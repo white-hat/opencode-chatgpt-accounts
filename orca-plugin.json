@@ -1,0 +1,85 @@
+{
+  "manifestVersion": 2,
+  "id": "opencode-chatgpt-accounts",
+  "name": "OpenCode ChatGPT Accounts",
+  "version": "0.1.0",
+  "description": "ChatGPT subscription usage and account switching for OpenCode V2.",
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "dist/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "accounts",
+        "title": "OpenCode ChatGPT",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [{ "id": "accounts.open", "title": "OpenCode: ChatGPT accounts" }],
+    "statusBarItems": [
+      {
+        "id": "usage",
+        "text": "OC loading",
+        "icon": "gauge",
+        "tooltip": "OpenCode ChatGPT accounts",
+        "command": "accounts.open"
+      }
+    ],
+    "settings": [
+      {
+        "key": "autoRefresh",
+        "title": "Refresh usage automatically",
+        "description": "Fetch usage on startup and periodically. Turn off to pause background requests; manual refresh still works.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "refreshSeconds",
+        "title": "Refresh interval (seconds)",
+        "type": "integer",
+        "minimum": 60,
+        "maximum": 3600,
+        "default": 120
+      },
+      {
+        "key": "opencodeExecutable",
+        "title": "OpenCode executable",
+        "description": "Executable name or absolute path, without arguments. Requires OpenCode V2.",
+        "type": "string",
+        "default": "opencode"
+      },
+      {
+        "key": "orcaExecutable",
+        "title": "Orca executable",
+        "description": "Used to open the account panel on a status-bar click. Empty uses orca on macOS, orca.exe on Windows, or orca-ide on Linux.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "pluginKey",
+        "title": "Qualified plugin key",
+        "description": "Usually discovered automatically. Set publisher.opencode-chatgpt-accounts if multiple copies are installed.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "xdgDataHome",
+        "title": "OpenCode XDG_DATA_HOME",
+        "description": "Optional absolute data path for a custom or Orca-managed OpenCode profile. Empty uses OpenCode’s default profile.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "xdgStateHome",
+        "title": "OpenCode XDG_STATE_HOME",
+        "description": "Optional absolute state path for the same profile. When set, CLI API calls use --standalone.",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [{ "kind": "settings:own" }]
+}
