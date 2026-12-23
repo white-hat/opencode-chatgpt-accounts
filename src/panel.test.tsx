@@ -2,6 +2,91 @@ import { assert, hostError, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type { AccountsState } from './protocol'
 
+test('quota history opens, displays delivery details, and closes', async () => {
+  const host = mockHost({ requests: {
+    'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null }),
+    'quota.history': () => ({ messages: [
+      { id: 1, session: 'Terminal One', kind: 'compaction', at: 1900000000000, delivery: 'accepted' },
+      { id: 2, session: 'Terminal Two', kind: 'keep-alive', at: 1900000000001, delivery: 'held' },
+      { id: 3, session: 'Terminal Three', kind: 'resume', at: 1900000000002, delivery: 'unknown' }
+    ] })
+  } })
+  const view = await mount(panel, { host })
+  try {
+    await view.press({ text: 'Quota history' })
+    assert.ok(view.find({ text: 'Terminal One' }))
+    assert.ok(view.find({ text: 'Compaction' }))
+    assert.ok(view.find({ text: 'Keep-alive' }))
+    assert.ok(view.find({ text: 'Resume' }))
+    assert.ok(view.find({ text: /Accepted by Orca.*not.*read/i }))
+    assert.ok(view.find({ text: /Held.*queued/i }))
+    assert.ok(view.find({ text: 'Unknown' }))
+    assert.equal(view.findAll({ type: 'RelativeTime' }).length, 3)
+    await view.press({ text: 'Quota history' })
+    assert.equal(view.find({ text: 'Terminal One' }), null)
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+  } finally { await view.unmount() }
+})
+
+test('quota history shows empty and failed requests', async () => {
+  let fail = false
+  const host = mockHost({ requests: {
+    'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null }),
+    'quota.history': () => {
+      if (fail) throw hostError('action_failed')
+      return { messages: [] }
+    }
+  } })
+  const view = await mount(panel, { host })
+  try {
+    await view.press({ text: 'Quota history' })
+    assert.ok(view.find({ text: 'No quota messages yet.' }))
+    await view.press({ text: 'Quota history' })
+    fail = true
+    await view.press({ text: 'Quota history' })
+    assert.ok(view.find({ text: 'Unable to load quota history.' }))
+  } finally { await view.unmount() }
+})
+
+test('a live quota history snapshot wins over an older pending request', async () => {
+  let resolve!: (value: { messages: [] }) => void
+  let markStarted!: () => void
+  const started = new Promise<void>((done) => { markStarted = done })
+  const response = new Promise<{ messages: [] }>((done) => { resolve = done })
+  const host = mockHost({ requests: {
+    'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null }),
+    'quota.history': () => {
+      markStarted()
+      return response
+    }
+  } })
+  const view = await mount(panel, { host })
+  try {
+    const opening = view.press({ text: 'Quota history' })
+    await started
+    const rendering = view.rerender()
+    await Promise.resolve()
+    const loading = view.find({ text: 'Loading quota history…' })
+    const posting = view.post('quota.history.changed', { messages: [
+      { id: 1, session: 'Live session', kind: 'resume', at: 1900000000000, delivery: 'accepted' }
+    ] })
+    const renderingLive = view.rerender()
+    await Promise.resolve()
+    const liveBeforeResponse = view.find({ text: 'Live session' })
+    resolve({ messages: [] })
+    await Promise.all([opening, posting, rendering, renderingLive])
+    await view.settled()
+    assert.ok(loading)
+    assert.ok(liveBeforeResponse)
+    assert.ok(view.find({ text: 'Live session' }))
+    assert.equal(view.find({ text: 'No quota messages yet.' }), null)
+  } finally {
+    resolve({ messages: [] })
+    await view.unmount()
+  }
+})
+
 test('preferences expose labeled dependent controls and persist an integer threshold and interval', async () => {
   const host = mockHost({
     capabilities: ['settings:own'],

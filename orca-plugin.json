@@ -32,7 +32,7 @@
       {
         "key": "autoRefresh",
         "title": "Refresh usage automatically",
-        "description": "Fetch usage on startup and periodically. When paused, manual refreshes and active keep-alive checks still work.",
+        "description": "Fetch usage on startup and periodically. When paused, manual refreshes and pending quota reset checks still work.",
         "type": "boolean",
         "default": true
       },
@@ -47,7 +47,7 @@
       {
         "key": "compactionWarnings",
         "title": "Compaction warnings",
-        "description": "Ask local OpenCode Chat agents to compact when the active account nears its limit; does not force compaction.",
+        "description": "Send quota mail to local OpenCode terminals from a dedicated Orca sender terminal; does not force compaction.",
         "type": "boolean",
         "default": false
       },
@@ -62,7 +62,7 @@
       {
         "key": "sessionKeepAlive",
         "title": "Session keep-alive",
-        "description": "Requires compaction warnings. Send ordinary chat messages while a near-limit 5-hour window is about to reset.",
+        "description": "Requires compaction warnings. Near a 5-hour reset, ask the agent to send keep-alives every 10 minutes instead of asking it to compact.",
         "type": "boolean",
         "default": false
       },
@@ -84,7 +84,7 @@
       {
         "key": "orcaExecutable",
         "title": "Orca executable",
-        "description": "Used to open the account panel and deliver enabled chat prompts. Empty uses orca on macOS, orca.exe on Windows, or orca-ide on Linux.",
+        "description": "Used to open the account panel and deliver enabled terminal mail. Empty uses orca on macOS, orca.exe on Windows, or orca-ide on Linux.",
         "type": "string",
         "default": ""
       },
@@ -111,5 +111,5 @@
       }
     ]
   },
-  "capabilities": [{ "kind": "settings:own" }]
+  "capabilities": [{ "kind": "settings:own" }, { "kind": "terminal:send" }]
 }

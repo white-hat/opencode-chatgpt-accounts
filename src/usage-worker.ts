@@ -1,7 +1,8 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createAccountService, type AccountTransport } from './accounts'
 import { readQuotaPreferences } from './preferences'
-import { createQuotaActions, type ChatTransport, type WarningJournal } from './quota-actions'
+import { createQuotaActions, type TerminalMailTransport, type WarningJournal } from './quota-actions'
+import { createQuotaHistory, type QuotaHistoryStore } from './quota-history'
 import type { AccountsState } from './protocol'
 
 const empty: AccountsState = { accounts: [], activeAccountId: null, updatedAt: null, error: null }
@@ -9,18 +10,19 @@ const empty: AccountsState = { accounts: [], activeAccountId: null, updatedAt: n
 export function createWorker(
   transport: AccountTransport,
   openPanel: () => Promise<void>,
-  chats?: ChatTransport,
-  quotaContext?: { profile: string; journal: WarningJournal }
+  mail?: TerminalMailTransport,
+  quotaContext?: { profile: string; journal: WarningJournal; history?: QuotaHistoryStore }
 ) {
   const controller = new AbortController()
   const subscriptions: { dispose(): void }[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
-  let quotaTimer: ReturnType<typeof setTimeout> | undefined
-  let quota: ReturnType<typeof createQuotaActions> | undefined
+  let resumeTimer: ReturnType<typeof setTimeout> | undefined
   let quotaRevision = 0
+  let quota: ReturnType<typeof createQuotaActions> | undefined
   let pending: Promise<AccountsState> | undefined
   let queue: Promise<void> = Promise.resolve()
   const service = createAccountService(transport)
+  const history = quotaContext?.history ?? createQuotaHistory()
   let state = empty
 
   return {
@@ -32,25 +34,46 @@ export function createWorker(
       const autoRefresh = settings.autoRefresh !== false
       const seconds = typeof settings.refreshSeconds === 'number' ? settings.refreshSeconds : 120
       const preferences = readQuotaPreferences(settings)
-      if (chats && preferences.compactionWarnings) quota = createQuotaActions(chats, preferences, quotaContext)
+      if (mail) quota = createQuotaActions(mail, preferences, { ...quotaContext, history })
+      let postedHistory: number | undefined
+
+      function postHistory() {
+        if (postedHistory === history.revision()) return
+        postedHistory = history.revision()
+        orca.panels.post('quota.history.changed', history.snapshot())
+      }
+
+      function scheduleResumeCheck(checkOverdue = false) {
+        clearTimeout(resumeTimer)
+        const due = quota?.nextResumeCheck(checkOverdue)
+        if (due == null || controller.signal.aborted) return
+        const revision = quotaRevision
+        resumeTimer = setTimeout(() => {
+          void (async () => {
+            // Don't race a manual/periodic refresh. If it hasn't published yet, it
+            // will observe quota and schedule the next check itself.
+            await pending?.catch(() => undefined)
+            if (revision !== quotaRevision || controller.signal.aborted) return
+            await refresh()
+          })().catch(() => {
+            orca.log('Unable to check whether the ChatGPT quota has reset.')
+            if (revision === quotaRevision) scheduleResumeCheck()
+          })
+        }, Math.min(2 ** 31 - 1, Math.max(1, due - Date.now())))
+        resumeTimer.unref?.()
+      }
 
       function observeQuota(next: AccountsState) {
         if (!quota) return
-        clearTimeout(quotaTimer)
+        clearTimeout(resumeTimer)
         const revision = ++quotaRevision
-        void quota.observe(next).then(() => {
-          const due = quota?.nextCheck()
-          if (due == null || revision !== quotaRevision || controller.signal.aborted) return
-          quotaTimer = setTimeout(() => {
-            void (async () => {
-              // A still-fetching refresh will observe after the deadline and cover this slot.
-              // If it already published quota and is only finishing status I/O, refresh again.
-              await pending?.catch(() => undefined)
-              if (revision === quotaRevision && !controller.signal.aborted) await refresh()
-            })().catch(() => { orca.log('Unable to update the ChatGPT usage indicator.') })
-          }, Math.max(1, due - Date.now()))
-          quotaTimer.unref?.()
-        }).catch(() => { orca.log('Unable to check ChatGPT quota warnings.') })
+        void quota.observe(next).catch(() => {
+          orca.log('Unable to check ChatGPT quota messages.')
+        }).finally(() => {
+          if (revision !== quotaRevision || controller.signal.aborted) return
+          scheduleResumeCheck()
+          postHistory()
+        })
       }
 
       async function publish(next: AccountsState): Promise<AccountsState> {
@@ -133,6 +156,7 @@ export function createWorker(
           return state
         }),
         orca.panels.handle('accounts.refresh', refresh),
+        orca.panels.handle('quota.history', () => history.snapshot()),
         orca.panels.handle('accounts.select', async (input) => {
           const id = (input as { accountId?: unknown } | null)?.accountId
           if (typeof id !== 'string' || !id || id.length > 1024) {
@@ -140,7 +164,7 @@ export function createWorker(
           }
           return run(async () => {
             quotaRevision++
-            clearTimeout(quotaTimer)
+            clearTimeout(resumeTimer)
             void quota?.cancel()
             return publish(await service.select(id, controller.signal))
           })
@@ -161,16 +185,19 @@ export function createWorker(
       })
       if (autoRefresh) {
         void poll()
+      } else {
+        scheduleResumeCheck(true)
       }
+      if (!controller.signal.aborted) postHistory()
     },
     async deactivate() {
       controller.abort()
       clearTimeout(timer)
-      clearTimeout(quotaTimer)
+      clearTimeout(resumeTimer)
       for (const subscription of subscriptions) {
         subscription.dispose()
       }
-      await Promise.all([queue, quota?.cancel()])
+      await Promise.all([queue, quota?.cancel(), mail?.dispose?.()])
     }
   }
 }

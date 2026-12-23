@@ -1,12 +1,11 @@
 import { runProcess } from '../vendor/orca-process-host/run-process'
 import type { AccountTransport } from './accounts'
-import type { ChatTarget, ChatTransport } from './quota-actions'
 
 type Settings = Record<string, unknown>
 const text = (settings: Settings, key: string, fallback = '') =>
   typeof settings[key] === 'string' && settings[key].trim() ? settings[key].trim() : fallback
 
-async function command(
+export async function command(
   program: string,
   args: string[],
   env: NodeJS.ProcessEnv,
@@ -101,7 +100,7 @@ export function nativeTransport(settings: Settings): AccountTransport {
   }
 }
 
-const orcaProgram = (settings: Settings) =>
+export const orcaProgram = (settings: Settings) =>
   text(
     settings,
     'orcaExecutable',
@@ -113,49 +112,6 @@ export function quotaProfile(settings: Settings): string {
     text(settings, 'xdgDataHome', process.env.XDG_DATA_HOME),
     text(settings, 'xdgStateHome', process.env.XDG_STATE_HOME)
   ])
-}
-
-const record = (value: unknown) =>
-  value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined
-
-export function nativeChatTransport(settings: Settings, run = command): ChatTransport {
-  const program = orcaProgram(settings)
-  const local = ['--json', '--environment', 'local']
-  return {
-    async list(signal) {
-      const response = record(await run(program, ['agent', 'list', ...local], process.env, signal))
-      const rows = record(response?.result)?.agents
-      if (response?.ok !== true || !Array.isArray(rows)) throw new Error('Orca chat listing unavailable')
-
-      const targets = new Map<string, ChatTarget>()
-      for (const item of rows) {
-        const row = record(item)
-        // Orca's v1.4.321 agent list does not expose profile or ChatGPT credential IDs.
-        if (row?.kind !== 'chat' || (row.agent !== 'opencode' && row.agent !== 'opencode2') ||
-            (row.hostId != null && row.hostId !== 'local') || typeof row.orcaSessionId !== 'string') {
-          continue
-        }
-        const id = row.orcaSessionId.replace(/^orca_session_id:/, '')
-        if (!/^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$/.test(id) || id.startsWith('term_')) continue
-        const idle = row.state === 'done' || row.state === 'idle'
-        // Conflicting status rows for one chat must not make a ping eligible.
-        targets.set(id, { id, idle: idle && targets.get(id)?.idle !== false })
-      }
-      return [...targets.values()]
-    },
-    async send(id, text, signal) {
-      const response = record(await run(
-        program, ['agent', 'send', `orca_session_id:${id}`, text, ...local], process.env, signal
-      ))
-      const result = record(response?.result)
-      if (result?.status === 'refused') return 'refused'
-      if (response?.ok !== true || result?.status !== 'accepted') return 'unknown'
-      const delivery = record(result.receipt)?.delivery
-      if (delivery === 'admitted_submitted') return 'submitted'
-      if (delivery === 'admitted_queued') return 'queued'
-      return 'unknown'
-    }
-  }
 }
 
 export async function openAccountsPanel(settings: Settings): Promise<void> {

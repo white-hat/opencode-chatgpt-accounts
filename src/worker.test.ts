@@ -1,9 +1,10 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { mock } from 'node:test'
+import { RESUME_MESSAGE } from './quota-actions'
+import { createQuotaHistory } from './quota-history'
 import { createWorker } from './usage-worker'
-import { KEEP_ALIVE, STOP_WARNING } from './quota-actions'
 
-test('fresh active usage triggers chat warnings without altering status publishing', async () => {
+test('fresh active usage triggers terminal mail without altering status publishing', async () => {
   const sent: string[] = []
   const worker = createWorker({
     async api() {
@@ -23,7 +24,7 @@ test('fresh active usage triggers chat warnings without altering status publishi
     },
     async send(id, message) {
       sent.push(`${id}: ${message}`)
-      return 'submitted'
+      return 'accepted'
     }
   })
   const host = mockHost({
@@ -96,16 +97,14 @@ test('the status bar follows the acknowledged OpenCode account selection', async
   }
 })
 
-test('a scheduled ping rechecks quota even with display polling paused and disposal cancels further ticks', async () => {
+test('polling paused: one reset check resumes the same session, with no periodic keep-alives', async () => {
   const minute = 60_000
   const start = 1_900_000_000_000
   const sent: string[] = []
   let refreshes = 0
-  let slowStatus: Promise<{ ok: true }> | undefined
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start })
   const host = mockHost({
     capabilities: ['settings:own'],
-    results: { 'statusBar.update': () => slowStatus ?? { ok: true } },
     settings: {
       autoRefresh: false, compactionWarnings: true, sessionKeepAlive: true, keepAliveMinutes: 45
     }
@@ -119,9 +118,11 @@ test('a scheduled ping rechecks quota even with display polling paused and dispo
     },
     async usage() {
       refreshes++
+      const recovered = Date.now() >= start + 40 * minute
       return { rate_limit: {
         primary_window: {
-          used_percent: 99, limit_window_seconds: 18000, reset_at: (start + 40 * minute) / 1000
+          used_percent: recovered ? 4 : 99, limit_window_seconds: 18000,
+          reset_at: (start + (recovered ? 340 : 40) * minute) / 1000
         },
         secondary_window: {
           used_percent: 30, limit_window_seconds: 604800, reset_at: (start + 86400 * 1000) / 1000
@@ -129,51 +130,41 @@ test('a scheduled ping rechecks quota even with display polling paused and dispo
       } }
     }
   }, async () => undefined, {
-    async list() { return [{ id: 'test-session', idle: true }] },
-    async send(_id, message) { sent.push(message); return 'submitted' }
+    async list() {
+      return [{ id: 'test-session', idle: true, sessionId: 'verified-session', label: 'Workspace · OpenCode' }]
+    },
+    async send(_id, message) { sent.push(message); return 'accepted' }
   })
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
   const mounted = await mountWorker(worker, { host })
-  let disposed = false
-  let finishStatus: (value: { ok: true }) => void = () => {}
   try {
     assert.equal(refreshes, 0)
     await mounted.request('accounts.refresh')
     await flush()
-    assert.deepEqual(sent, [STOP_WARNING])
-    mock.timers.tick(10 * minute - 1)
-    await flush()
-    assert.equal(refreshes, 1)
-
-    // Latest quota was observed just before the tick, but status publishing is still pending.
-    slowStatus = new Promise((resolve) => { finishStatus = resolve })
-    const manual = mounted.request('accounts.refresh')
-    await flush()
-    assert.equal(refreshes, 2)
-    mock.timers.tick(1)
-    await flush()
-    assert.equal(refreshes, 2)
-    slowStatus = undefined
-    finishStatus({ ok: true })
-    await manual
-    await flush()
-    assert.equal(refreshes, 3)
-    assert.deepEqual(sent, [STOP_WARNING, KEEP_ALIVE])
-    await mounted.deactivate()
-    disposed = true
+    assert.equal(sent.length, 1)
     mock.timers.tick(10 * minute)
     await flush()
-    assert.equal(refreshes, 3)
-    assert.deepEqual(sent, [STOP_WARNING, KEEP_ALIVE])
+    assert.equal(refreshes, 1)
+    assert.equal(sent.length, 1)
+    mock.timers.tick(30 * minute)
+    await flush()
+    assert.equal(refreshes, 2)
+    assert.deepEqual(sent.slice(1), [RESUME_MESSAGE])
+    mock.timers.tick(10 * minute)
+    await flush()
+    assert.equal(refreshes, 2)
+    assert.deepEqual((await mounted.request('quota.history')).messages, [
+      { id: 2, session: 'Workspace · OpenCode', kind: 'resume', at: start + 40 * minute, delivery: 'accepted' },
+      { id: 1, session: 'Workspace · OpenCode', kind: 'keep-alive', at: start, delivery: 'accepted' }
+    ])
+    assert.equal(mounted.posts.filter(({ event }) => event === 'quota.history.changed').length, 3)
   } finally {
-    slowStatus = undefined
-    finishStatus({ ok: true })
-    if (!disposed) await mounted.deactivate()
+    await mounted.deactivate()
     mock.timers.reset()
   }
 })
 
-test('a replacement paused worker clears accounts held by open panels', async () => {
+test('a replacement paused worker clears accounts and history held by open panels', async () => {
   const mounted = await mountWorker(
     createWorker(
       {
@@ -191,11 +182,111 @@ test('a replacement paused worker clears accounts held by open panels', async ()
     }
   )
   try {
-    assert.deepEqual(mounted.posts.at(-1), {
+    assert.deepEqual(mounted.posts.find(({ event }) => event === 'accounts.changed'), {
       event: 'accounts.changed',
       payload: { accounts: [], activeAccountId: null, updatedAt: null, error: null }
     })
+    assert.deepEqual(mounted.posts.find(({ event }) => event === 'quota.history.changed'), {
+      event: 'quota.history.changed',
+      payload: { messages: [] }
+    })
   } finally {
     await mounted.deactivate()
+  }
+})
+
+test('a replacement worker completes a pending resume even when new warnings are disabled', async () => {
+  const minute = 60_000
+  const start = 1_900_000_000_000
+  const resetAt = start + 10 * minute
+  const history = createQuotaHistory()
+  const sent: string[] = []
+  let refreshes = 0
+  let confirmed = false
+  let active = 'active'
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start })
+  const host = (compactionWarnings: boolean) => mockHost({
+    capabilities: ['settings:own'], settings: { autoRefresh: false, compactionWarnings }
+  })
+  const journal = new Map()
+  const worker = () => createWorker({
+    async api() {
+      return { data: [{
+        id: active, label: 'Active', active: true, integrationID: 'openai',
+        value: { type: 'oauth', methodID: 'chatgpt-browser', access: 'mock' }
+      }] }
+    },
+    async usage() {
+      refreshes++
+      return { rate_limit: { primary_window: {
+        used_percent: confirmed ? 5 : 97, limit_window_seconds: 18000,
+        reset_at: (confirmed ? resetAt + 300 * minute : resetAt) / 1000
+      } } }
+    }
+  }, async () => undefined, {
+    async list() { return [{ id: 'terminal', sessionId: 'session', idle: true, label: 'OpenCode' }] },
+    async send(_id, message) { sent.push(message); return 'accepted' }
+  }, { profile: 'same-profile', history, journal })
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
+  let mounted: Awaited<ReturnType<typeof mountWorker>> | undefined
+  try {
+    mounted = await mountWorker(worker(), { host: host(true) })
+    await mounted.request('accounts.refresh')
+    await flush()
+    await mounted.deactivate()
+    mounted = await mountWorker(worker(), { host: host(false) })
+    assert.deepEqual((await mounted.request('quota.history')).messages.map(({ kind }) => kind), ['compaction'])
+    active = 'other-account'
+    mock.timers.tick(10 * minute)
+    await flush()
+    assert.equal(refreshes, 2)
+    assert.equal(sent.length, 1)
+    confirmed = true
+    active = 'active'
+    mock.timers.tick(2 * minute)
+    await flush()
+    assert.equal(refreshes, 3)
+    assert.equal(sent[1], RESUME_MESSAGE)
+    assert.deepEqual((await mounted.request('quota.history')).messages.map(({ kind }) => kind), ['resume', 'compaction'])
+  } finally {
+    await mounted?.deactivate()
+    mock.timers.reset()
+  }
+})
+
+test('a replacement paused worker checks a pending resume near the end of its retry window', async () => {
+  const minute = 60_000
+  const resetAt = 1_900_000_000_000
+  const now = resetAt + 28.5 * minute
+  const history = createQuotaHistory()
+  history.track({ profile: 'same-profile', account: 'active', targetId: 'terminal', sessionId: 'session',
+    label: 'OpenCode', windows: [{ name: '5h', resetsAt: resetAt }] }, resetAt - 1)
+  const messages: string[] = []
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now })
+  const mounted = await mountWorker(createWorker({
+    async api() {
+      return { data: [{
+        id: 'active', label: 'Active', active: true, integrationID: 'openai',
+        value: { type: 'oauth', methodID: 'chatgpt-browser', access: 'mock' }
+      }] }
+    },
+    async usage() {
+      return { rate_limit: { primary_window: {
+        used_percent: 4, limit_window_seconds: 18000, reset_at: (resetAt + 300 * minute) / 1000
+      } } }
+    }
+  }, async () => undefined, {
+    async list() { return [{ id: 'terminal', sessionId: 'session', idle: true }] },
+    async send(_id, message) { messages.push(message); return 'accepted' }
+  }, { profile: 'same-profile', journal: new Map(), history }), {
+    host: mockHost({ capabilities: ['settings:own'], settings: { autoRefresh: false, compactionWarnings: true } })
+  })
+  try {
+    mock.timers.tick(1)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.deepEqual(messages, [RESUME_MESSAGE])
+  } finally {
+    await mounted.deactivate()
+    mock.timers.reset()
   }
 })

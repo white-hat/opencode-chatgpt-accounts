@@ -18,7 +18,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { AccountsState } from './protocol'
+import type { AccountsState, QuotaHistory } from './protocol'
 import { minutesRange, readQuotaPreferences, thresholdRange, type QuotaPreferences } from './preferences'
 
 const state = atom<AccountsState | null>(null)
@@ -29,8 +29,61 @@ const preferencesBusy = atom(false)
 const preferencesError = atom(false)
 const savedPreferences = atom<QuotaPreferences | null>(null)
 const draftPreferences = atom<QuotaPreferences | null>(null)
+const historyOpen = atom(false)
+const historyLoading = atom(false)
+const historyError = atom(false)
+const history = atom<QuotaHistory | null>(null)
 let signal: AbortSignal
 let revision = 0
+let historyRevision = 0
+
+async function toggleHistory(): Promise<void> {
+  if (read(historyOpen)) {
+    set(historyOpen, false)
+    historyRevision++
+    return
+  }
+  const runSignal = signal
+  const started = ++historyRevision
+  set(historyOpen, true)
+  set(history, null)
+  set(historyError, false)
+  set(historyLoading, true)
+  try {
+    const result = await plugin.request('quota.history', undefined, { signal: runSignal })
+    if (!runSignal.aborted && historyRevision === started) set(history, result)
+  } catch {
+    if (!runSignal.aborted && historyRevision === started) set(historyError, true)
+  } finally {
+    if (!runSignal.aborted && historyRevision === started) set(historyLoading, false)
+  }
+}
+
+function History() {
+  const current = read(history)
+  const labels = { compaction: 'Compaction', 'keep-alive': 'Keep-alive', resume: 'Resume' }
+  const deliveries = {
+    accepted: 'Accepted by Orca; does not mean read',
+    held: 'Held; queued',
+    unknown: 'Unknown'
+  }
+  return (
+    <Box padding="sm" gap="sm" border radius="md">
+      <Heading level={2}>Quota history</Heading>
+      {read(historyLoading) ? <Text muted>Loading quota history…</Text> : null}
+      {read(historyError) ? <Text tone="danger">Unable to load quota history.</Text> : null}
+      {current && current.messages.length === 0 ? <Text muted>No quota messages yet.</Text> : null}
+      {current?.messages.map((message) => (
+        <Box key={String(message.id)} gap="xs" padding="sm" border radius="md">
+          <Text weight="semibold">{message.session}</Text>
+          <Text>{labels[message.kind]}</Text>
+          <Text><RelativeTime at={message.at} /></Text>
+          <Text>{deliveries[message.delivery]}</Text>
+        </Box>
+      ))}
+    </Box>
+  )
+}
 
 async function editPreferences(): Promise<void> {
   if (read(preferencesBusy)) return
@@ -148,12 +201,12 @@ function Preferences() {
         </Stack>
       ) : pending ? <Text muted>Loading preferences…</Text> : null}
       <Text muted size="xs">
-        Warnings ask the agent to act; they do not force compaction. Orca does not identify the
-        profile or account in each chat, so prompts may reach any local OpenCode Chat.
+        Warnings ask the agent to act; they do not force compaction. A dedicated local Orca
+        terminal sends mail to OpenCode terminals. Orca does not expose their profile or account.
       </Text>
       <Text muted size="xs">
-        Keep-alives are ordinary chat turns. They may consume quota, be rejected, receive a reply,
-        or fail to preserve the KV cache.
+        Near reset, the warning can ask the agent to send keep-alives every 10 minutes. The plugin
+        sends no follow-up pings. Orca can hold mail while the agent is busy.
       </Text>
     </Box>
   )
@@ -188,10 +241,21 @@ export function setup(ctx: PanelContext): void {
   set(state, null)
   set(busy, false)
   set(requestError, false)
+  set(historyOpen, false)
+  set(historyLoading, false)
+  set(historyError, false)
+  set(history, null)
+  historyRevision++
   ctx.subscriptions.push(
     plugin.on('accounts.changed', (next) => {
       revision++
       set(state, next)
+    }),
+    plugin.on('quota.history.changed', (next) => {
+      historyRevision++
+      set(history, next)
+      set(historyLoading, false)
+      set(historyError, false)
     })
   )
   void run(() =>
@@ -209,6 +273,7 @@ export default function Panel() {
       <Row justify="between" wrap>
         <Heading>ChatGPT accounts</Heading>
         <Row gap="xs">
+          <Button variant="ghost" onPress={() => void toggleHistory()}>Quota history</Button>
           <Button
             variant="ghost"
             disabled={pending}
@@ -230,6 +295,7 @@ export default function Panel() {
         </Row>
       </Row>
       {editing ? <Preferences /> : null}
+      {read(historyOpen) ? <History /> : null}
       {pending ? <Text muted>Updating accounts…</Text> : null}
       {read(requestError) ? (
         <Text tone="danger">Unable to reach the account worker. Try refreshing.</Text>
