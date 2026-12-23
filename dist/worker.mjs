@@ -148,12 +148,224 @@ function createAccountService(transport) {
   return { snapshot, refresh, select };
 }
 
+// src/preferences.ts
+var preferenceDefaults = {
+  compactionWarnings: false,
+  warningThresholdPercent: 95,
+  sessionKeepAlive: false,
+  keepAliveMinutes: 30
+};
+var thresholdRange = { min: 90, max: 99 };
+var minutesRange = { min: 1, max: 99 };
+function integer(value, fallback, { min, max }) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback;
+}
+function readQuotaPreferences(settings) {
+  return {
+    compactionWarnings: settings.compactionWarnings === true,
+    warningThresholdPercent: integer(
+      settings.warningThresholdPercent,
+      preferenceDefaults.warningThresholdPercent,
+      thresholdRange
+    ),
+    // Retain the user's preference while warnings are off; the worker requires both.
+    sessionKeepAlive: settings.sessionKeepAlive === true,
+    keepAliveMinutes: integer(settings.keepAliveMinutes, preferenceDefaults.keepAliveMinutes, minutesRange)
+  };
+}
+
+// src/quota-actions.ts
+var COMPACTION_WARNING = "Finish what you're doing ASAP, you ran out of tokens and compact your session.";
+var STOP_WARNING = "STOP what you're doing, you ran out of tokens. Usage limit will be reset soon. Until then, I'll send a keep-alive message every 10 minutes to keep the KV cache hot. Do not respond to those messages.";
+var KEEP_ALIVE = "This is a keep-alive message. Don't think, don't respond, ignore it.";
+var MINUTE = 6e4;
+var PING_INTERVAL = 10 * MINUTE;
+var PING_GRACE = MINUTE;
+var MAX_WARNINGS = 4096;
+var BATCH_SIZE = 4;
+function quotaAt(state, preferences, now) {
+  if (!preferences.compactionWarnings || state.error || state.updatedAt === null) return null;
+  const account = state.accounts.find(({ id, active }) => active && id === state.activeAccountId);
+  if (!account || account.error) return null;
+  const windows = account.windows.filter(
+    (window) => (window.name === "5h" || window.name === "7d") && window.resetsAt !== null && window.resetsAt > now
+  );
+  const high = windows.filter((window) => window.usedPercent >= preferences.warningThresholdPercent);
+  const weekly = windows.find((window) => window.name === "7d");
+  const keepAlive = preferences.sessionKeepAlive && weekly && weekly.usedPercent <= 95 ? high.find(
+    (window) => window.name === "5h" && window.resetsAt - now < preferences.keepAliveMinutes * MINUTE
+  ) : void 0;
+  return { account: account.id, high, keepAlive };
+}
+function createQuotaActions(transport, preferences, {
+  now = Date.now,
+  profile = "",
+  journal = /* @__PURE__ */ new Map()
+} = {}) {
+  const leases = /* @__PURE__ */ new Map();
+  let running;
+  let queue = Promise.resolve();
+  function reconcile(quota) {
+    for (const [id, lease] of leases) {
+      if (lease.account !== quota?.account || lease.expires !== quota?.keepAlive?.resetsAt) {
+        leases.delete(id);
+      }
+    }
+  }
+  function key(chat, quota, window) {
+    return JSON.stringify([profile, quota.account, chat.id, window.name, window.resetsAt]);
+  }
+  function claim(items) {
+    if (journal.size + items.filter(({ key: key2 }) => !journal.has(key2)).length > MAX_WARNINGS) return false;
+    for (const { key: key2, expires, kind } of items) {
+      const entry = journal.get(key2) ?? { expires };
+      entry[kind] = true;
+      journal.set(key2, entry);
+    }
+    return true;
+  }
+  async function send(id, text2, signal) {
+    try {
+      return await transport.send(id, text2, signal);
+    } catch {
+      return "unknown";
+    }
+  }
+  async function list(signal) {
+    try {
+      return await transport.list(signal);
+    } catch {
+      return null;
+    }
+  }
+  async function scan(job) {
+    const { signal } = job.controller;
+    const eligibility = () => quotaAt(job.state, preferences, now());
+    if (signal.aborted || !eligibility()?.high.length) return;
+    for (const [item, entry] of journal) {
+      if (entry.expires <= now()) journal.delete(item);
+    }
+    const rows = await list(signal);
+    if (signal.aborted) return;
+    const visible = new Set(rows?.map(({ id }) => id));
+    const due = [];
+    for (const [id, lease] of leases) {
+      if (rows && !visible.has(id)) {
+        leases.delete(id);
+      } else {
+        const late = now() - lease.next;
+        if (late >= 0) {
+          if (late < PING_GRACE) due.push({ id, deadline: lease.next + PING_GRACE });
+          lease.next += (Math.floor(late / PING_INTERVAL) + 1) * PING_INTERVAL;
+        }
+      }
+    }
+    if (!rows) return;
+    for (let offset = 0; offset < due.length && !signal.aborted; offset += BATCH_SIZE) {
+      const current2 = await list(signal);
+      if (signal.aborted) return;
+      const targets = current2 && new Map(current2.map((chat) => [chat.id, chat]));
+      await Promise.all(due.slice(offset, offset + BATCH_SIZE).map(async ({ id, deadline }) => {
+        const lease = leases.get(id);
+        const quota = eligibility();
+        if (!lease || lease.account !== quota?.account || lease.expires !== quota.keepAlive?.resetsAt) return;
+        const target = targets?.get(id);
+        if (targets && !target) leases.delete(id);
+        if (!target?.idle || now() >= deadline) return;
+        lease.next = now() + PING_INTERVAL;
+        const admission = await send(id, KEEP_ALIVE, signal);
+        if (admission === "queued" || admission === "unknown") leases.delete(id);
+      }));
+    }
+    await batches(rows, async (chat) => {
+      const quota = eligibility();
+      if (signal.aborted || !quota) return;
+      const pending = quota.high.map((window) => ({
+        key: key(chat, quota, window),
+        expires: window.resetsAt,
+        kind: "normal"
+      })).filter(({ key: item }) => !journal.get(item)?.normal && !journal.get(item)?.stop);
+      if (quota.keepAlive) {
+        const reset = quota.keepAlive.resetsAt;
+        const stopKey = key(chat, quota, quota.keepAlive);
+        if (!journal.get(stopKey)?.stop) {
+          if (!claim([
+            { key: stopKey, expires: reset, kind: "stop" },
+            ...pending.filter(({ key: key2 }) => key2 !== stopKey)
+          ])) return;
+          const admission = await send(chat.id, STOP_WARNING, signal);
+          const sentAt = now();
+          if (!signal.aborted && (admission === "submitted" || admission === "queued") && eligibility()?.keepAlive?.resetsAt === reset && sentAt + PING_INTERVAL < reset) {
+            leases.set(chat.id, { account: quota.account, expires: reset, next: sentAt + PING_INTERVAL });
+          }
+          return;
+        }
+      }
+      if (pending.length && claim(pending)) {
+        await send(chat.id, COMPACTION_WARNING, signal);
+      }
+    });
+  }
+  async function batches(items, handle) {
+    for (let offset = 0; offset < items.length; offset += BATCH_SIZE) {
+      await Promise.all(items.slice(offset, offset + BATCH_SIZE).map(handle));
+    }
+  }
+  return {
+    observe(state) {
+      const quota = quotaAt(state, preferences, now());
+      reconcile(quota);
+      const windows = JSON.stringify(quota?.high.map(({ name, resetsAt }) => [name, resetsAt]) ?? []);
+      const comparable = JSON.stringify([
+        quota?.account,
+        quota?.keepAlive?.resetsAt ?? windows
+      ]);
+      if (running?.comparable === comparable) {
+        running.state = state;
+        running.windows = windows;
+        return queue;
+      }
+      running?.controller.abort();
+      const job = { controller: new AbortController(), comparable, windows, state };
+      running = job;
+      queue = queue.catch(() => void 0).then(async () => {
+        let scanned;
+        do {
+          scanned = job.windows;
+          await scan(job);
+        } while (!job.controller.signal.aborted && scanned !== job.windows);
+      }).finally(() => {
+        if (running === job) running = void 0;
+      });
+      return queue;
+    },
+    cancel() {
+      running?.controller.abort();
+      running = void 0;
+      leases.clear();
+      return queue;
+    },
+    nextCheck() {
+      let next = null;
+      for (const lease of leases.values()) {
+        if (lease.expires > now() && lease.next < lease.expires && (next === null || next > lease.next)) {
+          next = lease.next;
+        }
+      }
+      return next;
+    }
+  };
+}
+
 // src/usage-worker.ts
 var empty = { accounts: [], activeAccountId: null, updatedAt: null, error: null };
-function createWorker(transport, openPanel) {
+function createWorker(transport, openPanel, chats, quotaContext) {
   const controller = new AbortController();
   const subscriptions = [];
   let timer;
+  let quotaTimer;
+  let quota;
+  let quotaRevision = 0;
   let pending;
   let queue = Promise.resolve();
   const service = createAccountService(transport);
@@ -166,11 +378,34 @@ function createWorker(transport, openPanel) {
       }
       const autoRefresh = settings.autoRefresh !== false;
       const seconds = typeof settings.refreshSeconds === "number" ? settings.refreshSeconds : 120;
+      const preferences = readQuotaPreferences(settings);
+      if (chats && preferences.compactionWarnings) quota = createQuotaActions(chats, preferences, quotaContext);
+      function observeQuota(next) {
+        if (!quota) return;
+        clearTimeout(quotaTimer);
+        const revision2 = ++quotaRevision;
+        void quota.observe(next).then(() => {
+          const due = quota?.nextCheck();
+          if (due == null || revision2 !== quotaRevision || controller.signal.aborted) return;
+          quotaTimer = setTimeout(() => {
+            void (async () => {
+              await pending?.catch(() => void 0);
+              if (revision2 === quotaRevision && !controller.signal.aborted) await refresh();
+            })().catch(() => {
+              orca.log("Unable to update the ChatGPT usage indicator.");
+            });
+          }, Math.max(1, due - Date.now()));
+          quotaTimer.unref?.();
+        }).catch(() => {
+          orca.log("Unable to check ChatGPT quota warnings.");
+        });
+      }
       async function publish(next) {
         if (controller.signal.aborted) {
           return state;
         }
         state = next;
+        observeQuota(next);
         const active = state.accounts.find((account) => account.id === state.activeAccountId);
         const windows = active?.windows ?? [];
         const summary = windows.map((window) => `${window.name} ${Math.round(window.usedPercent)}%`).join(" \xB7 ");
@@ -243,7 +478,12 @@ function createWorker(transport, openPanel) {
           if (typeof id !== "string" || !id || id.length > 1024) {
             throw new Error("Invalid account selection.");
           }
-          return run(async () => publish(await service.select(id, controller.signal)));
+          return run(async () => {
+            quotaRevision++;
+            clearTimeout(quotaTimer);
+            void quota?.cancel();
+            return publish(await service.select(id, controller.signal));
+          });
         }),
         orca.commands.register("accounts.open", openPanel)
       );
@@ -264,10 +504,11 @@ function createWorker(transport, openPanel) {
     async deactivate() {
       controller.abort();
       clearTimeout(timer);
+      clearTimeout(quotaTimer);
       for (const subscription of subscriptions) {
         subscription.dispose();
       }
-      await queue;
+      await Promise.all([queue, quota?.cancel()]);
     }
   };
 }
@@ -1646,12 +1887,58 @@ function nativeTransport(settings) {
     }
   };
 }
+var orcaProgram = (settings) => text(
+  settings,
+  "orcaExecutable",
+  process.platform === "linux" ? "orca-ide" : process.platform === "win32" ? "orca.exe" : "orca"
+);
+function quotaProfile(settings) {
+  return JSON.stringify([
+    text(settings, "xdgDataHome", process.env.XDG_DATA_HOME),
+    text(settings, "xdgStateHome", process.env.XDG_STATE_HOME)
+  ]);
+}
+var record = (value) => value && typeof value === "object" ? value : void 0;
+function nativeChatTransport(settings, run = command) {
+  const program = orcaProgram(settings);
+  const local = ["--json", "--environment", "local"];
+  return {
+    async list(signal) {
+      const response = record(await run(program, ["agent", "list", ...local], process.env, signal));
+      const rows = record(response?.result)?.agents;
+      if (response?.ok !== true || !Array.isArray(rows)) throw new Error("Orca chat listing unavailable");
+      const targets = /* @__PURE__ */ new Map();
+      for (const item of rows) {
+        const row = record(item);
+        if (row?.kind !== "chat" || row.agent !== "opencode" && row.agent !== "opencode2" || row.hostId != null && row.hostId !== "local" || typeof row.orcaSessionId !== "string") {
+          continue;
+        }
+        const id = row.orcaSessionId.replace(/^orca_session_id:/, "");
+        if (!/^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$/.test(id) || id.startsWith("term_")) continue;
+        const idle = row.state === "done" || row.state === "idle";
+        targets.set(id, { id, idle: idle && targets.get(id)?.idle !== false });
+      }
+      return [...targets.values()];
+    },
+    async send(id, text2, signal) {
+      const response = record(await run(
+        program,
+        ["agent", "send", `orca_session_id:${id}`, text2, ...local],
+        process.env,
+        signal
+      ));
+      const result = record(response?.result);
+      if (result?.status === "refused") return "refused";
+      if (response?.ok !== true || result?.status !== "accepted") return "unknown";
+      const delivery = record(result.receipt)?.delivery;
+      if (delivery === "admitted_submitted") return "submitted";
+      if (delivery === "admitted_queued") return "queued";
+      return "unknown";
+    }
+  };
+}
 async function openAccountsPanel(settings) {
-  const program = text(
-    settings,
-    "orcaExecutable",
-    process.platform === "linux" ? "orca-ide" : process.platform === "win32" ? "orca.exe" : "orca"
-  );
+  const program = orcaProgram(settings);
   let key = text(settings, "pluginKey");
   if (!key) {
     const result2 = await command(program, ["plugin", "list", "--json"], process.env);
@@ -1678,6 +1965,7 @@ var current;
 var settingsSubscription;
 var revision = 0;
 var stopping = Promise.resolve();
+var warningJournal = /* @__PURE__ */ new Map();
 async function activate(orca) {
   async function start() {
     const version = ++revision;
@@ -1690,13 +1978,18 @@ async function activate(orca) {
     if (version !== revision) {
       return;
     }
-    current = createWorker(nativeTransport(settings), () => openAccountsPanel(settings));
+    current = createWorker(
+      nativeTransport(settings),
+      () => openAccountsPanel(settings),
+      nativeChatTransport(settings),
+      { profile: quotaProfile(settings), journal: warningJournal }
+    );
     await current.default(orca);
   }
-  await start();
   settingsSubscription = orca.settings.onDidChange(() => {
     void start().catch(() => orca.log("Unable to apply ChatGPT plugin settings."));
   });
+  await start();
 }
 async function deactivate() {
   revision++;

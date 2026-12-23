@@ -1,13 +1,23 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createAccountService, type AccountTransport } from './accounts'
+import { readQuotaPreferences } from './preferences'
+import { createQuotaActions, type ChatTransport, type WarningJournal } from './quota-actions'
 import type { AccountsState } from './protocol'
 
 const empty: AccountsState = { accounts: [], activeAccountId: null, updatedAt: null, error: null }
 
-export function createWorker(transport: AccountTransport, openPanel: () => Promise<void>) {
+export function createWorker(
+  transport: AccountTransport,
+  openPanel: () => Promise<void>,
+  chats?: ChatTransport,
+  quotaContext?: { profile: string; journal: WarningJournal }
+) {
   const controller = new AbortController()
   const subscriptions: { dispose(): void }[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
+  let quotaTimer: ReturnType<typeof setTimeout> | undefined
+  let quota: ReturnType<typeof createQuotaActions> | undefined
+  let quotaRevision = 0
   let pending: Promise<AccountsState> | undefined
   let queue: Promise<void> = Promise.resolve()
   const service = createAccountService(transport)
@@ -21,12 +31,34 @@ export function createWorker(transport: AccountTransport, openPanel: () => Promi
       }
       const autoRefresh = settings.autoRefresh !== false
       const seconds = typeof settings.refreshSeconds === 'number' ? settings.refreshSeconds : 120
+      const preferences = readQuotaPreferences(settings)
+      if (chats && preferences.compactionWarnings) quota = createQuotaActions(chats, preferences, quotaContext)
+
+      function observeQuota(next: AccountsState) {
+        if (!quota) return
+        clearTimeout(quotaTimer)
+        const revision = ++quotaRevision
+        void quota.observe(next).then(() => {
+          const due = quota?.nextCheck()
+          if (due == null || revision !== quotaRevision || controller.signal.aborted) return
+          quotaTimer = setTimeout(() => {
+            void (async () => {
+              // A still-fetching refresh will observe after the deadline and cover this slot.
+              // If it already published quota and is only finishing status I/O, refresh again.
+              await pending?.catch(() => undefined)
+              if (revision === quotaRevision && !controller.signal.aborted) await refresh()
+            })().catch(() => { orca.log('Unable to update the ChatGPT usage indicator.') })
+          }, Math.max(1, due - Date.now()))
+          quotaTimer.unref?.()
+        }).catch(() => { orca.log('Unable to check ChatGPT quota warnings.') })
+      }
 
       async function publish(next: AccountsState): Promise<AccountsState> {
         if (controller.signal.aborted) {
           return state
         }
         state = next
+        observeQuota(next)
         const active = state.accounts.find((account) => account.id === state.activeAccountId)
         const windows = active?.windows ?? []
         const summary = windows
@@ -106,7 +138,12 @@ export function createWorker(transport: AccountTransport, openPanel: () => Promi
           if (typeof id !== 'string' || !id || id.length > 1024) {
             throw new Error('Invalid account selection.')
           }
-          return run(async () => publish(await service.select(id, controller.signal)))
+          return run(async () => {
+            quotaRevision++
+            clearTimeout(quotaTimer)
+            void quota?.cancel()
+            return publish(await service.select(id, controller.signal))
+          })
         }),
         orca.commands.register('accounts.open', openPanel)
       )
@@ -129,10 +166,11 @@ export function createWorker(transport: AccountTransport, openPanel: () => Promi
     async deactivate() {
       controller.abort()
       clearTimeout(timer)
+      clearTimeout(quotaTimer)
       for (const subscription of subscriptions) {
         subscription.dispose()
       }
-      await queue
+      await Promise.all([queue, quota?.cancel()])
     }
   }
 }

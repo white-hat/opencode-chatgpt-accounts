@@ -32,7 +32,7 @@
       {
         "key": "autoRefresh",
         "title": "Refresh usage automatically",
-        "description": "Fetch usage on startup and periodically. Turn off to pause background requests; manual refresh still works.",
+        "description": "Fetch usage on startup and periodically. When paused, manual refreshes and active keep-alive checks still work.",
         "type": "boolean",
         "default": true
       },
@@ -45,6 +45,36 @@
         "default": 120
       },
       {
+        "key": "compactionWarnings",
+        "title": "Compaction warnings",
+        "description": "Ask local OpenCode Chat agents to compact when the active account nears its limit; does not force compaction.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "warningThresholdPercent",
+        "title": "Warning threshold (% used)",
+        "type": "integer",
+        "minimum": 90,
+        "maximum": 99,
+        "default": 95
+      },
+      {
+        "key": "sessionKeepAlive",
+        "title": "Session keep-alive",
+        "description": "Requires compaction warnings. Send ordinary chat messages while a near-limit 5-hour window is about to reset.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "keepAliveMinutes",
+        "title": "Keep-alive when reset is less than (minutes)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 99,
+        "default": 30
+      },
+      {
         "key": "opencodeExecutable",
         "title": "OpenCode executable",
         "description": "Executable name or absolute path, without arguments. Requires OpenCode V2.",
@@ -54,7 +84,7 @@
       {
         "key": "orcaExecutable",
         "title": "Orca executable",
-        "description": "Used to open the account panel on a status-bar click. Empty uses orca on macOS, orca.exe on Windows, or orca-ide on Linux.",
+        "description": "Used to open the account panel and deliver enabled chat prompts. Empty uses orca on macOS, orca.exe on Windows, or orca-ide on Linux.",
         "type": "string",
         "default": ""
       },
