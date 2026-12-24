@@ -13,10 +13,10 @@ An Orca plugin for OpenCode V2’s connected ChatGPT subscriptions. No Orca or O
 Requires Orca **1.4.248 or newer**, OpenCode **V2**, and an existing ChatGPT sign-in in OpenCode. Both CLIs must be on Orca’s `PATH`, or set by absolute path in the plugin’s settings. Git releases include `dist/worker.mjs`; you don’t need npm or a build to install.
 
 ```sh
-orca plugin install white-hat/opencode-chatgpt-accounts@v0.1.1 --json
+orca plugin install white-hat/opencode-chatgpt-accounts@v0.1.2 --json
 ```
 
-On Linux, use `orca-ide` instead of `orca` (the latter may be the GNOME screen reader). On Windows, use `orca.exe`. In Orca, you can also paste the [GitHub release URL](https://github.com/white-hat/opencode-chatgpt-accounts/releases/tag/v0.1.1) into **Settings → Plugins → Add plugin → From a Git URL…**. Orca installs from the release’s Git tag; you don’t need to download or unpack the attached ZIP.
+On Linux, use `orca-ide` instead of `orca` (the latter may be the GNOME screen reader). On Windows, use `orca.exe`. In Orca, you can also paste the [GitHub release URL](https://github.com/white-hat/opencode-chatgpt-accounts/releases/tag/v0.1.2) into **Settings → Plugins → Add plugin → From a Git URL…**. Orca installs from the release’s Git tag; you don’t need to download or unpack the attached ZIP.
 
 To install from a local checkout instead, run `orca plugin install . --json` from a clean copy without `node_modules` or `.orca`.
 
@@ -43,7 +43,7 @@ Settings changes take effect without restarting Orca. By default this plugin use
 
 ### Quota prompts
 
-Both options default to off. Enable **Compaction warnings** and set a threshold from **90–99% used** (default **95%**). Fresh 5-hour and weekly quota can trigger a warning once per live terminal session, account, and window reset during the plugin worker's lifetime. The message asks the agent to finish and compact; the plugin never compacts a session, changes OpenCode configuration, or activates an account to send mail.
+Both options default to off. Enable **Compaction warnings** and set a threshold from **90–99% used** (default **95%**). Fresh 5-hour and weekly quota can trigger a warning once per live terminal session, account, and window reset during the plugin worker's lifetime. The warning gives the agent the exact OpenCode command to queue compaction for its own session before continuing. Compaction reduces context size; it does not reset quota. The plugin never compacts a session, changes OpenCode configuration, or activates an account to send mail.
 
 **Session keep-alive** changes the warning text, not the delivery schedule. When a new warning is due for the 5-hour window, it resets in **less than** the configured **1–99 minutes** (default **30**), and at least 5% of the weekly quota remains, the warning can ask the agent to send keep-alive messages every 10 minutes until the stated reset time. The plugin sends one message per eligible session, with the same text across the fan-out. It sends no follow-up pings and does not replace a warning it already sent for that session and window. If current weekly data is unavailable, the plugin uses the normal warning.
 

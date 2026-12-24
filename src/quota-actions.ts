@@ -3,7 +3,8 @@ import type { AccountsState, UsageWindow } from './protocol'
 import { createQuotaHistory, type PendingResume, type QuotaHistoryStore } from './quota-history'
 
 export const COMPACTION_WARNING =
-  "Finish what you're doing ASAP, you ran out of tokens and compact your session."
+  'ChatGPT quota is near its limit. Before continuing your task, run this command now to queue compaction for your own OpenCode session: ' +
+  '`opencode api post "/api/session/$OPENCODE_SESSION_ID/compact" --data \'{}\'`.'
 export const RESUME_MESSAGE =
   'The ChatGPT usage limit has reset. Stop any keep-alive sequence and continue your work.'
 const STOP_PREFIX =

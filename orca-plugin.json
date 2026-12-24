@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "opencode-chatgpt-accounts",
   "name": "OpenCode ChatGPT Accounts",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "ChatGPT subscription usage and account switching for OpenCode V2.",
   "engines": { "orca": ">=1.4.248" },
   "execution": "trusted-worker",

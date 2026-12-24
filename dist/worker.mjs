@@ -241,7 +241,7 @@ function createQuotaHistory() {
 }
 
 // src/quota-actions.ts
-var COMPACTION_WARNING = "Finish what you're doing ASAP, you ran out of tokens and compact your session.";
+var COMPACTION_WARNING = "ChatGPT quota is near its limit. Before continuing your task, run this command now to queue compaction for your own OpenCode session: `opencode api post \"/api/session/$OPENCODE_SESSION_ID/compact\" --data '{}'`.";
 var RESUME_MESSAGE = "The ChatGPT usage limit has reset. Stop any keep-alive sequence and continue your work.";
 var STOP_PREFIX = "Pause your current task. The 5-hour ChatGPT quota is near its limit. Send keep-alive messages every 10 minutes until the 5-hour quota resets at ";
 var MINUTE = 6e4;

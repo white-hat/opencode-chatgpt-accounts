@@ -4,7 +4,7 @@ import { RESUME_MESSAGE } from './quota-actions'
 import { createQuotaHistory } from './quota-history'
 import { createWorker } from './usage-worker'
 
-test('fresh active usage triggers terminal mail without altering status publishing', async () => {
+test('fresh active usage mails the exact self-compaction command without altering status publishing', async () => {
   const sent: string[] = []
   const worker = createWorker({
     async api() {
@@ -36,7 +36,7 @@ test('fresh active usage triggers terminal mail without altering status publishi
     await mounted.request('accounts.refresh')
     await new Promise<void>((resolve) => setImmediate(resolve))
     assert.deepEqual(sent, [
-      "test-session: Finish what you're doing ASAP, you ran out of tokens and compact your session."
+      'test-session: ChatGPT quota is near its limit. Before continuing your task, run this command now to queue compaction for your own OpenCode session: `opencode api post "/api/session/$OPENCODE_SESSION_ID/compact" --data \'{}\'`.'
     ])
     assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'OC 5h 95%')
   } finally {
