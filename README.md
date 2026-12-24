@@ -16,7 +16,9 @@ Requires Orca **1.4.248 or newer**, OpenCode **V2**, and an existing ChatGPT sig
 orca plugin install white-hat/opencode-chatgpt-accounts@v0.1.0 --json
 ```
 
-On Linux, use `orca-ide` instead of `orca` (the latter may be the GNOME screen reader). On Windows, use `orca.exe`. To install from a local checkout instead, run `orca plugin install . --json` from a clean copy without `node_modules` or `.orca`.
+On Linux, use `orca-ide` instead of `orca` (the latter may be the GNOME screen reader). On Windows, use `orca.exe`. In Orca, you can also paste the [GitHub release URL](https://github.com/white-hat/opencode-chatgpt-accounts/releases/tag/v0.1.0) into **Settings → Plugins → Add plugin → From a Git URL…**. Orca installs from the release’s Git tag; you don’t need to download or unpack the attached ZIP.
+
+To install from a local checkout instead, run `orca plugin install . --json` from a clean copy without `node_modules` or `.orca`.
 
 Orca will ask for approval. Review the returned grants and repeat the exact command with its `--approve` fingerprint if you agree. This plugin runs a **trusted worker with your user account’s machine access**, invokes the OpenCode and Orca CLIs, reads OpenCode’s OAuth credentials to request usage, and can activate a connected ChatGPT account. Its declared host capabilities let it use its own settings and open and close its dedicated quota sender terminal. It does not type into target terminals.
 
@@ -87,4 +89,8 @@ With the Orca window minimized, run `orca plugin shot . --scenario accounts --wi
 
 CI validates the Git archive and runs the mock tests and panel scenarios on the minimum supported Orca CLI and a newer release. The newer CLI also generates the types for type-checking. `npm run build:check` fails if a fresh bundle differs from the committed worker and leaves the existing file untouched.
 
-For a release, update the version in `orca-plugin.json`, `package.json`, `package-lock.json`, and the install example. Commit the verified worker, tag the commit `v<version>`, and add the `orca-plugin` GitHub topic for directory discovery.
+### Release
+
+Update the version in `orca-plugin.json` and `package.json`, both root versions in `package-lock.json`, and the install example and release link above. Commit the verified worker, then push the release commit and its `v<version>` tag to GitHub. The [Release workflow](.github/workflows/release.yml) runs CI on the tagged commit, checks that the tag matches the package versions, and publishes a GitHub Release with `opencode-chatgpt-accounts-v<version>.zip`. The ZIP contains only tracked files from the tagged commit, including the bundled worker.
+
+Add the `orca-plugin` GitHub topic if you want the repository listed in Orca’s plugin directory.

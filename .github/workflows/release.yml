@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - name: Package the tagged commit
+        run: node scripts/package-release.mjs "$RELEASE_TAG" "$RUNNER_TEMP/opencode-chatgpt-accounts-$RELEASE_TAG.zip"
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" "$RUNNER_TEMP/opencode-chatgpt-accounts-$RELEASE_TAG.zip" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes "Install in Orca: \`orca plugin install $GITHUB_REPOSITORY@$RELEASE_TAG --json\`."

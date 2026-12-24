@@ -1,6 +1,10 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -56,3 +60,6 @@ jobs:
           orca-ide plugin types .
           npm run typecheck
           npm run build:check
+      - name: Test the release packager
+        if: matrix.typecheck
+        run: bash scripts/test-package-release.sh
