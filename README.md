@@ -93,4 +93,4 @@ CI validates the Git archive and runs the mock tests and panel scenarios on the 
 
 Update the version in `orca-plugin.json` and `package.json`, both root versions in `package-lock.json`, and the install example and release link above. Commit the verified worker, then push the release commit and its `v<version>` tag to GitHub. The [Release workflow](.github/workflows/release.yml) runs CI on the tagged commit, checks that the tag matches the package versions, and publishes a GitHub Release with `opencode-chatgpt-accounts-v<version>.zip`. The ZIP contains only tracked files from the tagged commit, including the bundled worker.
 
-Add the `orca-plugin` GitHub topic if you want the repository listed in Orca’s plugin directory.
+Don’t move or reuse a published version tag. Publish fixes under a new version instead. Add the `orca-plugin` GitHub topic if you want the repository listed in Orca’s plugin directory.

@@ -32,6 +32,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          tagged_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RELEASE_TAG" --jq '.sha')"
+          if [[ "$tagged_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The remote tag no longer points to the verified commit."
+            exit 1
+          fi
           gh release create "$RELEASE_TAG" "$RUNNER_TEMP/opencode-chatgpt-accounts-$RELEASE_TAG.zip" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --notes "Install in Orca: \`orca plugin install $GITHUB_REPOSITORY@$RELEASE_TAG --json\`."
