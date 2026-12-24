@@ -1,0 +1,58 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify with Orca ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Match engines.orca in orca-plugin.json.
+          - version: '1.4.248'
+            sha256: '3dee1b7d597b5a2914539dc995d9e4e1547e3bafb1e679295d5884f439cb4082'
+            typecheck: false
+          # 1.4.248's packaged CLI can run the tests, but its type generator is missing files.
+          - version: '1.4.274'
+            sha256: '96a2abd7172ac81338fe280678cdad4bd032c6d1591b11957acecae50ca54188'
+            typecheck: true
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      ORCA_VERSION: ${{ matrix.version }}
+      ORCA_DEB_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - name: Extract the verified Orca CLI
+        run: |
+          deb="$RUNNER_TEMP/orca.deb"
+          curl -fsSL --retry 3 -o "$deb" \
+            "https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/orca-ide_${ORCA_VERSION}_amd64.deb"
+          echo "$ORCA_DEB_SHA256  $deb" | sha256sum --check
+          dpkg-deb -x "$deb" "$RUNNER_TEMP/orca"
+          echo "$RUNNER_TEMP/orca/opt/Orca/resources/bin" >> "$GITHUB_PATH"
+      - name: Check the plugin as distributed by Git
+        run: |
+          release="$(mktemp -d)"
+          git archive HEAD | tar -xf - -C "$release"
+          orca-ide plugin validate "$release"
+          orca-ide plugin release-entry .
+          orca-ide plugin test "$release"
+          orca-ide plugin check "$release"
+      - name: Type-check and verify the committed worker
+        if: matrix.typecheck
+        run: |
+          npm ci
+          orca-ide plugin types .
+          npm run typecheck
+          npm run build:check

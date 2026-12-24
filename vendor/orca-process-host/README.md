@@ -1,3 +1,5 @@
 # Orca process host
 
-This is the unmodified subset of `src/packages/process-host/src` needed by `runProcess`, from [stablyai/orca at e5b05024](https://github.com/stablyai/orca/tree/e5b05024a2c6cfb2aef08e64c8ec48210ce60c31/src/packages/process-host/src). It preserves Orca's Windows executable and command-shim handling, bounded output, and subprocess cancellation. See the repository's `LICENSE` for the original MIT notice.
+This is the unmodified subset of `src/packages/process-host/src` needed by `runProcess`, from [stablyai/orca at `f28d4ab`](https://github.com/stablyai/orca/tree/f28d4ab797106cec2648fa821b5372b5795eb5cb/src/packages/process-host/src). All 16 TypeScript files match that public revision byte for byte. The launcher handles Windows executables and command shims, bounds captured output, and cancels subprocesses.
+
+The upstream [MIT license](https://github.com/stablyai/orca/blob/f28d4ab797106cec2648fa821b5372b5795eb5cb/LICENSE), copyright 2026 Lovecast Inc., is reproduced in this repository's [`LICENSE`](../../LICENSE) and applies to both the vendored source and the bundled copy in `dist/worker.mjs`.

@@ -9,19 +9,19 @@ An Orca plugin for OpenCode V2’s connected ChatGPT subscriptions. No Orca or O
 
 ## Install
 
-Requires Orca **1.4.248 or newer**, OpenCode **V2**, and an existing ChatGPT sign-in in OpenCode. Both CLIs must be on Orca’s `PATH`, or configured below. The packaged `dist/worker.mjs` is included; installation needs no dependency installation or build.
+Requires Orca **1.4.248 or newer**, OpenCode **V2**, and an existing ChatGPT sign-in in OpenCode. Both CLIs must be on Orca’s `PATH`, or set by absolute path in the plugin’s settings. Git releases include `dist/worker.mjs`; you don’t need npm or a build to install.
 
 ```sh
-orca plugin install . --json
+orca plugin install white-hat/opencode-chatgpt-accounts@v0.1.0 --json
 ```
 
-Run from a clean copy of this repository, without `node_modules` or `.orca`. On Linux, use `orca-ide` instead of `orca` (the latter may be the GNOME screen reader). On Windows, use `orca.exe`.
+On Linux, use `orca-ide` instead of `orca` (the latter may be the GNOME screen reader). On Windows, use `orca.exe`. To install from a local checkout instead, run `orca plugin install . --json` from a clean copy without `node_modules` or `.orca`.
 
 Orca will ask for approval. Review the returned grants and repeat the exact command with its `--approve` fingerprint if you agree. This plugin runs a **trusted Node worker with your user account’s machine access**, invokes the OpenCode and Orca CLIs, reads OpenCode’s OAuth credentials to request usage, and can activate a connected ChatGPT account. Its only declared host capability is access to its own settings.
 
 After approval, the usage indicator appears automatically. The panel is also available in Orca’s right sidebar or through **OpenCode: ChatGPT accounts** in the command palette.
 
-If you previously installed the plugin from the Orca checkout, run the install command above from this repository to set the new source folder. For subsequent changes to that folder, run `orca plugin update local.opencode-chatgpt-accounts --json`.
+To update a Git install, run `orca plugin update white-hat.opencode-chatgpt-accounts --json`. For a local-folder install, run `orca plugin update local.opencode-chatgpt-accounts --json` to re-copy the original folder. If you move from a local install to the Git release, disable the local copy to avoid duplicate indicators.
 
 ## Settings
 
@@ -41,8 +41,9 @@ Settings changes take effect without restarting Orca. By default this plugin use
 ## Boundaries and security
 
 - Switching changes the active credential in the selected OpenCode profile, not just this panel. OpenCode decides how subsequent provider requests use it; an already-running request is not restarted.
-- Only OpenAI OAuth credentials created by OpenCode’s ChatGPT browser, headless, or token-sharing methods are listed. This is separate from OpenCode Go usage and Codex CLI accounts.
-- Credentials stay in OpenCode’s storage. Access tokens are used only by the worker and are never included in panel responses, status-bar text, or logs. Account labels, IDs, and quota snapshots are held in memory only; this plugin does not persist credentials or account data.
+- The OpenCode CLI returns its credential roster to the trusted worker. The worker filters it locally and shows only OpenAI OAuth credentials from OpenCode’s ChatGPT browser, headless, or token-sharing methods. This is separate from OpenCode Go usage and Codex CLI accounts.
+- By default, the worker requests usage as soon as it starts and every two minutes for **all** eligible accounts, not just the active one. Each request sends that account’s OAuth access token as a bearer token, plus its ChatGPT account ID if available, over HTTPS to `chatgpt.com`. Turn off automatic refresh in plugin settings to stop background requests. Manual refresh and switching still fetch usage.
+- The plugin does not persist credentials or account snapshots. It does not include access tokens in panel responses, status-bar text, or plugin logs. The panel receives account labels, local credential IDs, and usage data; the status-bar tooltip shows the active account label.
 - Expired credentials show an instruction to use that account in OpenCode to refresh its sign-in. The plugin does not refresh OAuth tokens or rewrite credential files itself.
 - Usage uses ChatGPT’s unofficial `backend-api/wham/usage` endpoint. It may change or be unavailable. A failed quota request does not prevent account switching. Network errors never fall back to a fabricated zero-percent quota.
 - The worker connects directly over HTTPS. It does not inherit Orca’s application proxy settings or arbitrary shell environment overrides.
@@ -51,15 +52,22 @@ Settings changes take effect without restarting Orca. By default this plugin use
 
 ## Develop
 
-Development requires Node.js 22 or later and npm. The worker bundle includes Orca’s cross-platform process launcher from `vendor/orca-process-host/`, so installed copies have no runtime npm dependencies. Rebuild and commit `dist/worker.mjs` when changing worker code.
+Development requires Node.js 22 or later and npm. Use Orca 1.4.274 or newer to generate typings. The worker bundle includes [Orca’s cross-platform process launcher](vendor/orca-process-host/README.md), so installed copies have no runtime npm dependencies. Rebuild and commit `dist/worker.mjs` when changing worker code.
 
 ```sh
 npm ci
 orca plugin types .
 npm run build
+npm run build:check
 orca plugin test .
 orca plugin check .
 npm run typecheck
 ```
 
-`build.mjs` rejects bundles with non-Node runtime imports. Plugin types are generated into the ignored `.orca/types` directory. Use `orca plugin dev load .` for a development checkout with generated types and dependencies; Orca's regular installer includes untracked files and rejects symlinks. Panel check scenarios use paused refresh and mocked worker responses; they do not read real OpenCode credentials or switch real accounts.
+`build.mjs` rejects bundles with non-Node runtime imports. Plugin types are generated into the ignored `.orca/types` directory. Use `orca plugin dev load .` for a development checkout with generated types and dependencies; Orca's regular installer includes untracked files and rejects symlinks.
+
+With the Orca window minimized, run `orca plugin shot . --scenario accounts --width 440` to capture the panel using sample accounts. This scenario pauses refresh and mocks worker responses; it does not read real OpenCode credentials or switch real accounts.
+
+CI validates the Git archive and runs the mock tests and panel scenarios on the minimum supported Orca CLI and a newer release. The newer CLI also generates the types for type-checking. `npm run build:check` fails if a fresh bundle differs from the committed worker and leaves the existing file untouched.
+
+For a release, update the version in `orca-plugin.json`, `package.json`, `package-lock.json`, and the install example. Commit the verified worker, tag the commit `v<version>`, and add the `orca-plugin` GitHub topic for directory discovery.
