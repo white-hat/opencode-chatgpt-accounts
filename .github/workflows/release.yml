@@ -32,7 +32,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tagged_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RELEASE_TAG" --jq '.sha')"
+          tagged_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq '.sha')"
           if [[ "$tagged_commit" != "$(git rev-parse HEAD)" ]]; then
             echo "::error::The remote tag no longer points to the verified commit."
             exit 1

@@ -13,10 +13,10 @@ An Orca plugin for OpenCode V2’s connected ChatGPT subscriptions. No Orca or O
 Requires Orca **1.4.248 or newer**, OpenCode **V2**, and an existing ChatGPT sign-in in OpenCode. Both CLIs must be on Orca’s `PATH`, or set by absolute path in the plugin’s settings. Git releases include `dist/worker.mjs`; you don’t need npm or a build to install.
 
 ```sh
-orca plugin install white-hat/opencode-chatgpt-accounts@v0.1.0 --json
+orca plugin install white-hat/opencode-chatgpt-accounts@v0.1.1 --json
 ```
 
-On Linux, use `orca-ide` instead of `orca` (the latter may be the GNOME screen reader). On Windows, use `orca.exe`. In Orca, you can also paste the [GitHub release URL](https://github.com/white-hat/opencode-chatgpt-accounts/releases/tag/v0.1.0) into **Settings → Plugins → Add plugin → From a Git URL…**. Orca installs from the release’s Git tag; you don’t need to download or unpack the attached ZIP.
+On Linux, use `orca-ide` instead of `orca` (the latter may be the GNOME screen reader). On Windows, use `orca.exe`. In Orca, you can also paste the [GitHub release URL](https://github.com/white-hat/opencode-chatgpt-accounts/releases/tag/v0.1.1) into **Settings → Plugins → Add plugin → From a Git URL…**. Orca installs from the release’s Git tag; you don’t need to download or unpack the attached ZIP.
 
 To install from a local checkout instead, run `orca plugin install . --json` from a clean copy without `node_modules` or `.orca`.
 
