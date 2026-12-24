@@ -85,7 +85,9 @@ function createAccountService(transport) {
           account.error = "Use this account in OpenCode to refresh its sign-in.";
         } else {
           try {
+            const usageStartedAt = Date.now();
             account.windows = usageWindows(await transport.usage(credential, signal));
+            account.usageStartedAt = usageStartedAt;
           } catch {
             account.error = "Unable to load usage for this account.";
           }
@@ -148,15 +150,299 @@ function createAccountService(transport) {
   return { snapshot, refresh, select };
 }
 
+// src/preferences.ts
+var preferenceDefaults = {
+  compactionWarnings: false,
+  warningThresholdPercent: 95,
+  sessionKeepAlive: false,
+  keepAliveMinutes: 30
+};
+var thresholdRange = { min: 90, max: 99 };
+var minutesRange = { min: 1, max: 99 };
+function integer(value, fallback, { min, max }) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback;
+}
+function readQuotaPreferences(settings) {
+  return {
+    compactionWarnings: settings.compactionWarnings === true,
+    warningThresholdPercent: integer(
+      settings.warningThresholdPercent,
+      preferenceDefaults.warningThresholdPercent,
+      thresholdRange
+    ),
+    // Retain the user's preference while warnings are off; the worker requires both.
+    sessionKeepAlive: settings.sessionKeepAlive === true,
+    keepAliveMinutes: integer(settings.keepAliveMinutes, preferenceDefaults.keepAliveMinutes, minutesRange)
+  };
+}
+
+// src/quota-history.ts
+var MAX_HISTORY = 100;
+var MAX_PENDING = 4096;
+var RESUME_GRACE = 30 * 6e4;
+var RESUME_RETRY = 2 * 6e4;
+function createQuotaHistory() {
+  const messages = [];
+  const pending = /* @__PURE__ */ new Map();
+  let revision2 = 0;
+  function record2(message) {
+    messages.unshift({ id: ++revision2, ...message });
+    if (messages.length > MAX_HISTORY) messages.pop();
+  }
+  function track(input, now) {
+    const key = JSON.stringify([input.profile, input.account, input.targetId, input.sessionId]);
+    let previous = pending.get(key);
+    if (previous && previous.expiresAt <= now) {
+      pending.delete(key);
+      previous = void 0;
+    }
+    if (!previous && pending.size >= MAX_PENDING) {
+      for (const [key2, item] of pending) {
+        if (item.expiresAt <= now) pending.delete(key2);
+      }
+    }
+    if (!previous && pending.size >= MAX_PENDING) return;
+    const windows = new Map(previous?.windows.map((window) => [window.name, window]));
+    for (const window of input.windows) {
+      if ((windows.get(window.name)?.resetsAt ?? -Infinity) < window.resetsAt) windows.set(window.name, window);
+    }
+    const resets = [...windows.values()];
+    const resetsAt = Math.max(...resets.map(({ resetsAt: resetsAt2 }) => resetsAt2));
+    pending.set(key, { ...input, windows: resets, resetsAt, expiresAt: resetsAt + RESUME_GRACE });
+  }
+  function forAccount(profile, account, now) {
+    const matches = [];
+    for (const [key, item] of pending) {
+      if (item.expiresAt <= now) pending.delete(key);
+      else if (item.profile === profile && (account === void 0 || item.account === account)) {
+        matches.push([key, item]);
+      }
+    }
+    return matches;
+  }
+  return {
+    record: record2,
+    track,
+    forAccount,
+    complete(key) {
+      pending.delete(key);
+    },
+    nextCheck(profile, now, checkOverdue) {
+      let next = Infinity;
+      for (const [, item] of forAccount(profile, void 0, now)) {
+        const time = item.resetsAt > now ? item.resetsAt : checkOverdue ? now : now + RESUME_RETRY;
+        if (time < item.expiresAt) next = Math.min(next, time);
+      }
+      return Number.isFinite(next) ? next : null;
+    },
+    revision: () => revision2,
+    snapshot: () => ({ messages: messages.slice() })
+  };
+}
+
+// src/quota-actions.ts
+var COMPACTION_WARNING = "Finish what you're doing ASAP, you ran out of tokens and compact your session.";
+var RESUME_MESSAGE = "The ChatGPT usage limit has reset. Stop any keep-alive sequence and continue your work.";
+var STOP_PREFIX = "Pause your current task. The 5-hour ChatGPT quota is near its limit. Send keep-alive messages every 10 minutes until the 5-hour quota resets at ";
+var MINUTE = 6e4;
+var MAX_WARNINGS = 4096;
+var BATCH_SIZE = 4;
+function stopWarning(resetsAt) {
+  return `${STOP_PREFIX}${new Date(resetsAt).toISOString()}. If the reset time has passed, do not start.`;
+}
+function isStopWarning(text2) {
+  if (!text2.startsWith(STOP_PREFIX)) return false;
+  const resetsAt = Date.parse(text2.slice(STOP_PREFIX.length, STOP_PREFIX.length + 24));
+  return Number.isFinite(resetsAt) && text2 === stopWarning(resetsAt);
+}
+function quotaAt(state, preferences, now) {
+  if (state.error || state.updatedAt === null) return null;
+  const account = state.accounts.find(({ id, active }) => active && id === state.activeAccountId);
+  if (!account || account.error) return null;
+  const reported = account.windows.filter(({ name }) => name === "5h" || name === "7d");
+  const windows = reported.filter(
+    (window) => window.resetsAt !== null && window.resetsAt > now
+  );
+  const high = preferences.compactionWarnings ? windows.filter((window) => window.usedPercent >= preferences.warningThresholdPercent) : [];
+  const weekly = windows.find((window) => window.name === "7d");
+  const keepAlive = preferences.sessionKeepAlive && weekly && weekly.usedPercent <= 95 ? high.find(
+    (window) => window.name === "5h" && window.resetsAt - now < preferences.keepAliveMinutes * MINUTE
+  ) : void 0;
+  return {
+    account: account.id,
+    usageStartedAt: account.usageStartedAt,
+    windows,
+    high,
+    keepAlive,
+    overThreshold: reported.some(({ usedPercent }) => usedPercent >= preferences.warningThresholdPercent)
+  };
+}
+function quotaWindows(quota) {
+  return quota?.high.map(({ name, resetsAt }) => [name, resetsAt]) ?? [];
+}
+function createQuotaActions(transport, preferences, {
+  now = Date.now,
+  profile = "",
+  journal = /* @__PURE__ */ new Map(),
+  history = createQuotaHistory()
+} = {}) {
+  let running;
+  let queue = Promise.resolve();
+  function key(target, quota, window) {
+    return JSON.stringify([profile, quota.account, target.id, window.name, window.resetsAt]);
+  }
+  async function send(id, text2, signal, canDispatch) {
+    try {
+      return await transport.send(id, text2, signal, canDispatch);
+    } catch {
+      return "unknown";
+    }
+  }
+  async function list(signal) {
+    try {
+      return await transport.list(signal);
+    } catch {
+      return null;
+    }
+  }
+  function resetConfirmed(quota, item, at) {
+    return quota?.account === item.account && !quota.overThreshold && quota.usageStartedAt !== void 0 && quota.usageStartedAt >= item.resetsAt && at >= item.resetsAt && at < item.expiresAt && item.windows.every((old) => quota.windows.some(
+      (current2) => current2.name === old.name && current2.resetsAt > old.resetsAt
+    ));
+  }
+  function confirmedResumes(quota) {
+    if (!quota || quota.overThreshold) return [];
+    const at = now();
+    return history.forAccount(profile, quota.account, at).filter(
+      ([, item]) => resetConfirmed(quota, item, at)
+    );
+  }
+  async function scan(job) {
+    const { signal } = job.controller;
+    const eligibility = () => quotaAt(job.state, preferences, now());
+    const starting = eligibility();
+    if (signal.aborted || !starting || !starting.high.length && !confirmedResumes(starting).length) return;
+    for (const [item, expires] of journal) {
+      if (expires <= now()) journal.delete(item);
+    }
+    const listed = await list(signal);
+    if (!listed || signal.aborted) return;
+    const rows = listed.filter(({ idle, busy }) => idle || busy);
+    const live = new Map(rows.map((target) => [target.id, target]));
+    const resumable = confirmedResumes(eligibility());
+    await batches(resumable, async ([id, episode]) => {
+      const target = live.get(episode.targetId);
+      const canDispatch = () => !signal.aborted && resetConfirmed(eligibility(), episode, now());
+      if (target?.sessionId !== episode.sessionId || !canDispatch()) return;
+      const delivery = await send(episode.targetId, RESUME_MESSAGE, signal, canDispatch);
+      if (delivery !== "refused") {
+        history.complete(id);
+        history.record({ session: episode.label, kind: "resume", at: now(), delivery });
+      }
+    });
+    const quota = eligibility();
+    if (signal.aborted || !quota?.high.length) return;
+    const recipients = rows.map((target) => ({
+      target,
+      pending: quota.high.filter((window) => !journal.has(key(target, quota, window)))
+    })).filter(({ pending }) => pending.length > 0);
+    const shortWindow = quota.keepAlive;
+    const keepAlive = shortWindow && recipients.every(({ pending }) => pending.includes(shortWindow));
+    const message = keepAlive ? stopWarning(shortWindow.resetsAt) : COMPACTION_WARNING;
+    await batches(recipients, async ({ target, pending }) => {
+      const current2 = eligibility();
+      if (signal.aborted || current2?.account !== quota.account || keepAlive && current2.keepAlive?.resetsAt !== shortWindow.resetsAt) return;
+      const valid = new Set(current2.high.map((window) => key(target, current2, window)));
+      const items = pending.map((window) => ({
+        id: key(target, quota, window),
+        window
+      })).filter(({ id }) => valid.has(id) && !journal.has(id));
+      if (!items.length || journal.size + items.length > MAX_WARNINGS) return;
+      for (const { id, window } of items) journal.set(id, window.resetsAt);
+      const delivery = await send(target.id, message, signal);
+      if (delivery === "refused") {
+        for (const { id } of items) journal.delete(id);
+        return;
+      }
+      const label = target.label ?? target.sessionId ?? "OpenCode terminal";
+      const at = now();
+      history.record({ kind: keepAlive ? "keep-alive" : "compaction", session: label, at, delivery });
+      if (delivery !== "unknown" && target.sessionId) {
+        history.track({
+          profile,
+          account: quota.account,
+          targetId: target.id,
+          sessionId: target.sessionId,
+          label,
+          windows: items.map(({ window }) => window)
+        }, at);
+      }
+    });
+  }
+  async function batches(items, handle) {
+    for (let offset = 0; offset < items.length; offset += BATCH_SIZE) {
+      await Promise.all(items.slice(offset, offset + BATCH_SIZE).map(handle));
+    }
+  }
+  return {
+    observe(state) {
+      const quota = quotaAt(state, preferences, now());
+      const comparable = JSON.stringify([
+        quota?.account,
+        quota?.keepAlive?.resetsAt ?? quotaWindows(quota)
+      ]);
+      if (running?.comparable === comparable) {
+        running.state = state;
+        return queue;
+      }
+      running?.controller.abort();
+      const job = { controller: new AbortController(), comparable, state };
+      running = job;
+      queue = queue.catch(() => void 0).then(async () => {
+        function eligibilityKey() {
+          const quota2 = quotaAt(job.state, preferences, now());
+          return JSON.stringify([
+            quota2?.keepAlive?.resetsAt,
+            quota2?.usageStartedAt,
+            quota2?.overThreshold,
+            quotaWindows(quota2),
+            quota2?.windows.map(({ name, resetsAt }) => [name, resetsAt])
+          ]);
+        }
+        let scanned;
+        do {
+          scanned = eligibilityKey();
+          await scan(job);
+        } while (!job.controller.signal.aborted && scanned !== eligibilityKey());
+      }).finally(() => {
+        if (running === job) running = void 0;
+      });
+      return queue;
+    },
+    cancel() {
+      running?.controller.abort();
+      running = void 0;
+      return queue;
+    },
+    nextResumeCheck(checkOverdue) {
+      return history.nextCheck(profile, now(), checkOverdue);
+    }
+  };
+}
+
 // src/usage-worker.ts
 var empty = { accounts: [], activeAccountId: null, updatedAt: null, error: null };
-function createWorker(transport, openPanel) {
+function createWorker(transport, openPanel, mail, quotaContext) {
   const controller = new AbortController();
   const subscriptions = [];
   let timer;
+  let resumeTimer;
+  let quotaRevision = 0;
+  let quota;
   let pending;
   let queue = Promise.resolve();
   const service = createAccountService(transport);
+  const history = quotaContext?.history ?? createQuotaHistory();
   let state = empty;
   return {
     async default(orca) {
@@ -166,11 +452,49 @@ function createWorker(transport, openPanel) {
       }
       const autoRefresh = settings.autoRefresh !== false;
       const seconds = typeof settings.refreshSeconds === "number" ? settings.refreshSeconds : 120;
+      const preferences = readQuotaPreferences(settings);
+      if (mail) quota = createQuotaActions(mail, preferences, { ...quotaContext, history });
+      let postedHistory;
+      function postHistory() {
+        if (postedHistory === history.revision()) return;
+        postedHistory = history.revision();
+        orca.panels.post("quota.history.changed", history.snapshot());
+      }
+      function scheduleResumeCheck(checkOverdue = false) {
+        clearTimeout(resumeTimer);
+        const due = quota?.nextResumeCheck(checkOverdue);
+        if (due == null || controller.signal.aborted) return;
+        const revision2 = quotaRevision;
+        resumeTimer = setTimeout(() => {
+          void (async () => {
+            await pending?.catch(() => void 0);
+            if (revision2 !== quotaRevision || controller.signal.aborted) return;
+            await refresh();
+          })().catch(() => {
+            orca.log("Unable to check whether the ChatGPT quota has reset.");
+            if (revision2 === quotaRevision) scheduleResumeCheck();
+          });
+        }, Math.min(2 ** 31 - 1, Math.max(1, due - Date.now())));
+        resumeTimer.unref?.();
+      }
+      function observeQuota(next) {
+        if (!quota) return;
+        clearTimeout(resumeTimer);
+        const revision2 = ++quotaRevision;
+        void quota.observe(next).catch(() => {
+          orca.log("Unable to check ChatGPT quota messages.");
+        }).finally(() => {
+          if (revision2 !== quotaRevision || controller.signal.aborted) return;
+          scheduleResumeCheck();
+          postHistory();
+        });
+      }
       async function publish(next) {
         if (controller.signal.aborted) {
           return state;
         }
         state = next;
+        observeQuota(next);
         const active = state.accounts.find((account) => account.id === state.activeAccountId);
         const windows = active?.windows ?? [];
         const summary = windows.map((window) => `${window.name} ${Math.round(window.usedPercent)}%`).join(" \xB7 ");
@@ -238,12 +562,18 @@ function createWorker(transport, openPanel) {
           return state;
         }),
         orca.panels.handle("accounts.refresh", refresh),
+        orca.panels.handle("quota.history", () => history.snapshot()),
         orca.panels.handle("accounts.select", async (input) => {
           const id = input?.accountId;
           if (typeof id !== "string" || !id || id.length > 1024) {
             throw new Error("Invalid account selection.");
           }
-          return run(async () => publish(await service.select(id, controller.signal)));
+          return run(async () => {
+            quotaRevision++;
+            clearTimeout(resumeTimer);
+            void quota?.cancel();
+            return publish(await service.select(id, controller.signal));
+          });
         }),
         orca.commands.register("accounts.open", openPanel)
       );
@@ -259,15 +589,19 @@ function createWorker(transport, openPanel) {
       });
       if (autoRefresh) {
         void poll();
+      } else {
+        scheduleResumeCheck(true);
       }
+      if (!controller.signal.aborted) postHistory();
     },
     async deactivate() {
       controller.abort();
       clearTimeout(timer);
+      clearTimeout(resumeTimer);
       for (const subscription of subscriptions) {
         subscription.dispose();
       }
-      await queue;
+      await Promise.all([queue, quota?.cancel(), mail?.dispose?.()]);
     }
   };
 }
@@ -1646,12 +1980,19 @@ function nativeTransport(settings) {
     }
   };
 }
+var orcaProgram = (settings) => text(
+  settings,
+  "orcaExecutable",
+  process.platform === "linux" ? "orca-ide" : process.platform === "win32" ? "orca.exe" : "orca"
+);
+function quotaProfile(settings) {
+  return JSON.stringify([
+    text(settings, "xdgDataHome", process.env.XDG_DATA_HOME),
+    text(settings, "xdgStateHome", process.env.XDG_STATE_HOME)
+  ]);
+}
 async function openAccountsPanel(settings) {
-  const program = text(
-    settings,
-    "orcaExecutable",
-    process.platform === "linux" ? "orca-ide" : process.platform === "win32" ? "orca.exe" : "orca"
-  );
+  const program = orcaProgram(settings);
   let key = text(settings, "pluginKey");
   if (!key) {
     const result2 = await command(program, ["plugin", "list", "--json"], process.env);
@@ -1673,11 +2014,320 @@ async function openAccountsPanel(settings) {
   }
 }
 
+// src/terminal-mail.ts
+var terminalHandle = (value) => typeof value === "string" && /^term_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+var record = (value) => value !== null && typeof value === "object" ? value : void 0;
+var labelPart = (value) => {
+  if (typeof value !== "string" || /[/\\]/.test(value)) return void 0;
+  const cleaned = value.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned ? cleaned.slice(0, 60) : void 0;
+};
+function listTerminalTargets(raw) {
+  const response = record(raw);
+  const worktrees = record(response?.result)?.worktrees;
+  if (response?.ok !== true || !Array.isArray(worktrees)) throw new Error("Orca terminals unavailable");
+  const targets = /* @__PURE__ */ new Map();
+  const ambiguous = /* @__PURE__ */ new Set();
+  for (const item of worktrees) {
+    const worktree = record(item);
+    if (worktree?.hostId !== "local" || worktree.isArchived === true || typeof worktree.worktreeId !== "string" || !Array.isArray(worktree.agents)) continue;
+    for (const entry of worktree.agents) {
+      const row = record(entry);
+      if (!row || !terminalHandle(row.address) || row.structuredHostOwned || row.hasLivePty !== true || row.restoredUnconfirmed || row.agentType !== "opencode" && row.agentType !== "opencode2" || typeof row.paneKey !== "string" || !row.paneKey) continue;
+      if (!["working", "done", "blocked", "waiting"].includes(String(row.state))) continue;
+      const sessionId = typeof row.orcaSessionId === "string" && row.orcaSessionId.trim() ? row.orcaSessionId : void 0;
+      const id = JSON.stringify([worktree.worktreeId, row.address, row.paneKey, sessionId ?? null]);
+      const prior = targets.get(row.address);
+      if (prior && prior.id !== id) ambiguous.add(row.address);
+      const identityKey = record(worktree.identity)?.key;
+      const labelId = labelPart(sessionId?.slice(-12)) ?? row.address.slice(-8);
+      targets.set(row.address, {
+        id,
+        handle: row.address,
+        sessionId,
+        label: [labelPart(worktree.displayName), labelPart(row.displayName) ?? labelPart(row.conversationName) ?? labelPart(row.taskTitle), labelId].filter(Boolean).join(" \xB7 "),
+        workspaceId: typeof identityKey === "string" && identityKey ? `identity:${identityKey}` : worktree.worktreeId,
+        idle: row.state === "done" && row.agentWait === null && prior?.idle !== false,
+        busy: row.state === "working" && row.agentWait === null && prior?.busy !== false
+      });
+    }
+  }
+  return [...targets.values()].filter(({ handle }) => !ambiguous.has(handle));
+}
+async function discoverTerminalTargets(program, env, signal, run = command) {
+  return listTerminalTargets(await run(
+    program,
+    ["worktree", "ps", "--agent-wait", "--json", "--environment", "local"],
+    env,
+    signal
+  ));
+}
+async function sendTerminalMail(program, env, target, text2, signal, run = command) {
+  const sender = env.ORCA_TERMINAL_HANDLE;
+  if (!terminalHandle(sender) || env.ORCA_AGENT_SESSION_ID || !terminalHandle(target) || sender === target || text2 !== COMPACTION_WARNING && text2 !== RESUME_MESSAGE && !isStopWarning(text2) || signal.aborted) return "refused";
+  const response = record(await run(program, [
+    "orchestration",
+    "send",
+    "--environment",
+    "local",
+    "--to",
+    target,
+    "--type",
+    "status",
+    "--subject",
+    text2 === RESUME_MESSAGE ? "ChatGPT quota reset" : "ChatGPT quota warning",
+    "--body",
+    text2,
+    "--json",
+    "--full"
+  ], env, signal));
+  const result = record(response?.result);
+  const message = record(result?.message);
+  if (response?.ok !== true || typeof message?.id !== "string" || message.to_handle !== target || message.from_handle !== sender) return "unknown";
+  const warnings = Array.isArray(result?.warnings) ? result.warnings.map((warning) => record(warning)?.code) : [];
+  if (warnings.includes("recipient_delivery_held")) return "held";
+  return warnings.some((code) => code !== "legacy_terminal_recipient") ? "unknown" : "accepted";
+}
+
+// src/terminal-sender.ts
+import { mkdtemp, rmdir } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+var SenderLaunchError = class extends Error {
+};
+var readyTimeout = 12e3;
+var maxFrame = 4096;
+var maxPending = 4;
+function frames(socket, accept) {
+  let buffered = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk) => {
+    buffered += chunk;
+    let end;
+    while ((end = buffered.indexOf("\n")) >= 0) {
+      if (end > maxFrame) {
+        socket.destroy();
+        return;
+      }
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      try {
+        const frame = record(JSON.parse(line));
+        if (!frame) throw new Error("Invalid sender frame");
+        accept(frame);
+      } catch {
+        socket.destroy();
+        return;
+      }
+    }
+    if (buffered.length > maxFrame) socket.destroy();
+  });
+  socket.on("error", () => socket.destroy());
+}
+var write = (socket, frame) => {
+  if (!socket.destroyed) socket.write(`${JSON.stringify(frame)}
+`);
+};
+function waitFor(promise, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    void promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+async function openTerminalSender(launch, close, moduleUrl, program, life) {
+  const directory = await mkdtemp(join(tmpdir(), "orca-quota-"));
+  const path = join(directory, "mail");
+  const server = createServer();
+  let socket;
+  let ownedHandle;
+  let ready = false;
+  let sequence = 0;
+  let closing;
+  let launched;
+  const pending = /* @__PURE__ */ new Map();
+  let identify = () => {
+  };
+  let disconnected = () => {
+  };
+  const handshake = new Promise((resolve, reject) => {
+    identify = resolve;
+    disconnected = reject;
+  });
+  void handshake.catch(() => void 0);
+  const stop = () => closing ??= (async () => {
+    socket?.destroy();
+    await new Promise((resolve) => server.close(() => resolve()));
+    await launched?.catch(() => void 0);
+    await Promise.all([
+      rmdir(directory).catch(() => void 0),
+      ownedHandle ? close(ownedHandle).catch(() => void 0) : void 0
+    ]);
+  })();
+  server.on("connection", (client) => {
+    if (socket || life.aborted) {
+      client.destroy();
+      return;
+    }
+    socket = client;
+    frames(client, (frame) => {
+      if (!ready) {
+        if (!terminalHandle(frame.hello)) {
+          client.destroy();
+          return;
+        }
+        identify(frame.hello);
+        return;
+      }
+      if (typeof frame.n === "number" && ["accepted", "held", "refused", "unknown"].includes(String(frame.result))) {
+        pending.get(frame.n)?.(frame.result);
+      }
+    });
+    client.once("close", () => {
+      disconnected(new Error("Orca quota sender disconnected"));
+      for (const done of pending.values()) done("unknown");
+    });
+  });
+  server.on("error", (error) => disconnected(error));
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(path, resolve);
+    });
+    life.throwIfAborted();
+    const arg = Buffer.from(JSON.stringify([moduleUrl, path, program, process.env.ORCA_USER_DATA_PATH])).toString("base64url");
+    const boot = 'const [url,...args] = JSON.parse(Buffer.from(process.argv[1],"base64url")); await (await import(url)).runTerminalSender(...args);';
+    const timeout = AbortSignal.any([life, AbortSignal.timeout(readyTimeout)]);
+    launched = launch(`exec node --input-type=module -e '${boot}' -- ${arg}`).catch(() => {
+      throw new SenderLaunchError("Orca could not create the quota sender terminal");
+    }).then(async (id) => {
+      if (!terminalHandle(id)) throw new Error("No Orca quota sender handle");
+      if (timeout.aborted || closing) {
+        await close(id).catch(() => void 0);
+        throw new Error("Orca quota sender launch expired");
+      }
+      ownedHandle = id;
+      return id;
+    });
+    const [expected, actual] = await waitFor(Promise.all([launched, handshake]), timeout);
+    if (expected !== actual || !socket || socket.destroyed) throw new Error("Wrong Orca quota sender");
+    ready = true;
+    return {
+      isOpen: () => socket?.destroyed === false && !life.aborted,
+      send(handle, body, signal) {
+        const client = socket;
+        if (!client || client.destroyed || signal.aborted || life.aborted || pending.size >= maxPending || handle === ownedHandle) return Promise.resolve("refused");
+        const n = ++sequence;
+        return new Promise((resolve) => {
+          const done = (result) => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", abort);
+            pending.delete(n);
+            resolve(result);
+          };
+          const abort = () => {
+            write(client, { cancel: n });
+            done("unknown");
+          };
+          const timer = setTimeout(abort, 17e3);
+          signal.addEventListener("abort", abort, { once: true });
+          pending.set(n, done);
+          write(client, { n, handle, body });
+        });
+      },
+      close: stop
+    };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+async function runTerminalSender(path, program, userData, run = command, env = process.env) {
+  const handle = env.ORCA_TERMINAL_HANDLE;
+  if (!terminalHandle(handle) || env.ORCA_AGENT_SESSION_ID) return;
+  const cliEnv = { ...env, ...userData ? { ORCA_USER_DATA_PATH: userData } : {} };
+  const socket = createConnection(path);
+  const pending = /* @__PURE__ */ new Map();
+  frames(socket, (frame) => {
+    if (typeof frame.cancel === "number") {
+      pending.get(frame.cancel)?.abort();
+      return;
+    }
+    const { n, handle: target, body } = frame;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || !terminalHandle(target) || typeof body !== "string" || pending.has(n)) {
+      socket.destroy();
+      return;
+    }
+    if (pending.size >= maxPending) {
+      write(socket, { n, result: "refused" });
+      return;
+    }
+    const job = new AbortController();
+    pending.set(n, job);
+    void sendTerminalMail(program, cliEnv, target, body, job.signal, run).then(
+      (result) => write(socket, { n, result }),
+      () => write(socket, { n, result: "unknown" })
+    ).finally(() => pending.delete(n));
+  });
+  socket.once("connect", () => write(socket, { hello: handle }));
+  await new Promise((resolve) => socket.once("close", () => {
+    for (const job of pending.values()) job.abort();
+    resolve();
+  }));
+}
+
+// src/terminal-transport.ts
+function terminalMailTransport(program, moduleUrl, create, close, discover = discoverTerminalTargets, open = openTerminalSender, now = Date.now) {
+  const life = new AbortController();
+  let opening;
+  let retryAt = 0;
+  const reads = /* @__PURE__ */ new WeakMap();
+  function current2(signal) {
+    const existing = reads.get(signal);
+    if (existing) return existing;
+    const next = discover(program, process.env, AbortSignal.any([signal, life.signal])).finally(() => reads.delete(signal));
+    reads.set(signal, next);
+    return next;
+  }
+  return {
+    async list(signal) {
+      const targets = await current2(signal);
+      if (!targets.length || signal.aborted || life.signal.aborted) return [];
+      if (now() < retryAt) return [];
+      opening ??= open((script) => create(targets[0].workspaceId, script), close, moduleUrl, program, life.signal).catch((error) => {
+        if (error instanceof SenderLaunchError && !life.signal.aborted) {
+          retryAt = now() + 12e4;
+          opening = void 0;
+        }
+        throw error;
+      });
+      const sender = await opening;
+      return signal.aborted || !sender.isOpen() ? [] : targets;
+    },
+    async send(id, text2, signal, canDispatch) {
+      const sender = await opening;
+      if (!sender || signal.aborted || life.signal.aborted) return "refused";
+      const targets = await current2(signal).catch(() => void 0);
+      const target = targets?.find((entry) => entry.id === id);
+      if (!target || !target.idle && !target.busy || text2 === RESUME_MESSAGE && !target.sessionId?.trim() || signal.aborted || life.signal.aborted || canDispatch?.() === false) return "refused";
+      return sender.send(target.handle, text2, AbortSignal.any([signal, life.signal]));
+    },
+    async dispose() {
+      life.abort();
+      await (await opening?.catch(() => void 0))?.close();
+    }
+  };
+}
+
 // src/worker.ts
 var current;
 var settingsSubscription;
 var revision = 0;
 var stopping = Promise.resolve();
+var warningJournal = /* @__PURE__ */ new Map();
+var quotaHistory = createQuotaHistory();
 async function activate(orca) {
   async function start() {
     const version = ++revision;
@@ -1690,13 +2340,30 @@ async function activate(orca) {
     if (version !== revision) {
       return;
     }
-    current = createWorker(nativeTransport(settings), () => openAccountsPanel(settings));
+    const mail = (process.platform === "darwin" || process.platform === "linux") && orca.host.has("terminal.create") && orca.host.has("terminal.close") ? terminalMailTransport(
+      orcaProgram(settings),
+      import.meta.url,
+      async (workspaceId, command2) => (await orca.host.call("terminal.create", {
+        workspaceId,
+        title: "OpenCode quota sender",
+        command: command2
+      })).terminalId,
+      async (terminalId) => {
+        await orca.host.call("terminal.close", { terminalId });
+      }
+    ) : void 0;
+    current = createWorker(
+      nativeTransport(settings),
+      () => openAccountsPanel(settings),
+      mail,
+      { profile: quotaProfile(settings), journal: warningJournal, history: quotaHistory }
+    );
     await current.default(orca);
   }
-  await start();
   settingsSubscription = orca.settings.onDidChange(() => {
     void start().catch(() => orca.log("Unable to apply ChatGPT plugin settings."));
   });
+  await start();
 }
 async function deactivate() {
   revision++;
@@ -1709,5 +2376,6 @@ async function deactivate() {
 }
 export {
   deactivate,
-  activate as default
+  activate as default,
+  runTerminalSender
 };

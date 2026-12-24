@@ -5,7 +5,7 @@ type Settings = Record<string, unknown>
 const text = (settings: Settings, key: string, fallback = '') =>
   typeof settings[key] === 'string' && settings[key].trim() ? settings[key].trim() : fallback
 
-async function command(
+export async function command(
   program: string,
   args: string[],
   env: NodeJS.ProcessEnv,
@@ -100,12 +100,22 @@ export function nativeTransport(settings: Settings): AccountTransport {
   }
 }
 
-export async function openAccountsPanel(settings: Settings): Promise<void> {
-  const program = text(
+export const orcaProgram = (settings: Settings) =>
+  text(
     settings,
     'orcaExecutable',
     process.platform === 'linux' ? 'orca-ide' : process.platform === 'win32' ? 'orca.exe' : 'orca'
   )
+
+export function quotaProfile(settings: Settings): string {
+  return JSON.stringify([
+    text(settings, 'xdgDataHome', process.env.XDG_DATA_HOME),
+    text(settings, 'xdgStateHome', process.env.XDG_STATE_HOME)
+  ])
+}
+
+export async function openAccountsPanel(settings: Settings): Promise<void> {
+  const program = orcaProgram(settings)
   let key = text(settings, 'pluginKey')
   if (!key) {
     const result = (await command(program, ['plugin', 'list', '--json'], process.env)) as {

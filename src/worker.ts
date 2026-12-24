@@ -1,11 +1,18 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createWorker } from './usage-worker'
-import { nativeTransport, openAccountsPanel } from './native-cli'
+import { nativeTransport, openAccountsPanel, orcaProgram, quotaProfile } from './native-cli'
+import type { WarningJournal } from './quota-actions'
+import { createQuotaHistory } from './quota-history'
+import { terminalMailTransport } from './terminal-transport'
+
+export { runTerminalSender } from './terminal-sender'
 
 let current: ReturnType<typeof createWorker> | undefined
 let settingsSubscription: { dispose(): void } | undefined
 let revision = 0
 let stopping: Promise<void> = Promise.resolve()
+const warningJournal: WarningJournal = new Map()
+const quotaHistory = createQuotaHistory()
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function start(): Promise<void> {
@@ -19,13 +26,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (version !== revision) {
       return
     }
-    current = createWorker(nativeTransport(settings), () => openAccountsPanel(settings))
+    const mail = (process.platform === 'darwin' || process.platform === 'linux') &&
+      orca.host.has('terminal.create') && orca.host.has('terminal.close') ? terminalMailTransport(
+        orcaProgram(settings), import.meta.url,
+        async (workspaceId, command) => (await orca.host.call('terminal.create', {
+          workspaceId, title: 'OpenCode quota sender', command
+        })).terminalId,
+        async (terminalId) => { await orca.host.call('terminal.close', { terminalId }) }
+      ) : undefined
+    current = createWorker(
+      nativeTransport(settings),
+      () => openAccountsPanel(settings),
+      mail,
+      { profile: quotaProfile(settings), journal: warningJournal, history: quotaHistory }
+    )
     await current.default(orca)
   }
-  await start()
   settingsSubscription = orca.settings.onDidChange(() => {
     void start().catch(() => orca.log('Unable to apply ChatGPT plugin settings.'))
   })
+  await start()
 }
 
 export async function deactivate(): Promise<void> {

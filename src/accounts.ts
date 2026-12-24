@@ -136,7 +136,9 @@ export function createAccountService(transport: AccountTransport) {
           account.error = 'Use this account in OpenCode to refresh its sign-in.'
         } else {
           try {
+            const usageStartedAt = Date.now()
             account.windows = usageWindows(await transport.usage(credential, signal))
+            account.usageStartedAt = usageStartedAt
           } catch {
             account.error = 'Unable to load usage for this account.'
           }
