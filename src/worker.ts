@@ -1,17 +1,16 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createWorker } from './usage-worker'
-import { nativeTransport, openAccountsPanel, orcaProgram, quotaProfile } from './native-cli'
-import type { WarningJournal } from './quota-actions'
-import { createQuotaHistory } from './quota-history'
-import { terminalMailTransport } from './terminal-transport'
-
-export { runTerminalSender } from './terminal-sender'
+import {
+  canCompact, compactionApiSupported, liveLocalTerminals, nativeTransport, openAccountsPanel, quotaProfile
+} from './native-cli'
+import { listCompactionTargets } from './compaction-targets'
+import { createQuotaHistory } from './quota-actions'
 
 let current: ReturnType<typeof createWorker> | undefined
 let settingsSubscription: { dispose(): void } | undefined
 let revision = 0
 let stopping: Promise<void> = Promise.resolve()
-const warningJournal: WarningJournal = new Map()
+const compactionJournal = new Map<string, number>()
 const quotaHistory = createQuotaHistory()
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -26,19 +25,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (version !== revision) {
       return
     }
-    const mail = (process.platform === 'darwin' || process.platform === 'linux') &&
-      orca.host.has('terminal.create') && orca.host.has('terminal.close') ? terminalMailTransport(
-        orcaProgram(settings), import.meta.url,
-        async (workspaceId, command) => (await orca.host.call('terminal.create', {
-          workspaceId, title: 'OpenCode quota sender', command
-        })).terminalId,
-        async (terminalId) => { await orca.host.call('terminal.close', { terminalId }) }
-      ) : undefined
+    const unavailable = orca.api.minor < 10 ? 'Automatic compaction requires Orca host API 1.10 (Orca 1.4.321).' :
+      !canCompact(settings) ? 'Automatic compaction requires the default OpenCode shared service.' : undefined
+    quotaHistory.setNotice(settings.autoCompaction === true ? unavailable : undefined)
+    const transport = nativeTransport(settings)
     current = createWorker(
-      nativeTransport(settings),
+      transport,
       () => openAccountsPanel(settings),
-      mail,
-      { profile: quotaProfile(settings), journal: warningJournal, history: quotaHistory }
+      {
+        listTargets: async (signal, workspaceIds) => {
+          if (unavailable || signal.aborted) return []
+          if (!workspaceIds && !compactionApiSupported(await transport.api('get', '/api/info', signal))) {
+            if (!signal.aborted) quotaHistory.setNotice('Automatic compaction requires OpenCode 2.6 or newer.')
+            return []
+          }
+          const live = await liveLocalTerminals(settings, signal)
+          const result = await listCompactionTargets(orca, signal, live.handles, workspaceIds)
+          if (!signal.aborted && (!workspaceIds || live.incomplete || result.incomplete)) {
+            quotaHistory.setNotice(live.incomplete || result.incomplete ?
+              'Orca returned an incomplete session list. Some sessions could not be checked.' : undefined)
+          }
+          return result.targets
+        },
+        profile: quotaProfile(settings), journal: compactionJournal, history: quotaHistory
+      }
     )
     await current.default(orca)
   }

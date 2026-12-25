@@ -2,134 +2,98 @@ import { assert, hostError, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type { AccountsState } from './protocol'
 
-test('quota history opens, displays delivery details, and closes', async () => {
+test('compaction history distinguishes queued requests from unconfirmed attempts', async () => {
   const host = mockHost({ requests: {
     'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null }),
-    'quota.history': () => ({ messages: [
-      { id: 1, session: 'Terminal One', kind: 'compaction', at: 1900000000000, delivery: 'accepted' },
-      { id: 2, session: 'Terminal Two', kind: 'keep-alive', at: 1900000000001, delivery: 'held' },
-      { id: 3, session: 'Terminal Three', kind: 'resume', at: 1900000000002, delivery: 'unknown' }
+    'quota.history': () => ({ attempts: [
+      { id: 1, session: 'Terminal One', at: 1900000000000, status: 'queued' },
+      { id: 2, session: 'Terminal Two', at: 1900000000001, status: 'unconfirmed' }
     ] })
   } })
   const view = await mount(panel, { host })
   try {
-    await view.press({ text: 'Quota history' })
+    await view.press({ text: 'Compaction history' })
     assert.ok(view.find({ text: 'Terminal One' }))
-    assert.ok(view.find({ text: 'Compaction' }))
-    assert.ok(view.find({ text: 'Keep-alive' }))
-    assert.ok(view.find({ text: 'Resume' }))
-    assert.ok(view.find({ text: /Accepted by Orca.*not.*read/i }))
-    assert.ok(view.find({ text: /Held.*queued/i }))
-    assert.ok(view.find({ text: 'Unknown' }))
-    assert.equal(view.findAll({ type: 'RelativeTime' }).length, 3)
-    await view.press({ text: 'Quota history' })
+    assert.ok(view.find({ text: /Queued.*not.*completed/i }))
+    assert.ok(view.find({ text: /Unconfirmed/i }))
+    assert.equal(view.findAll({ type: 'RelativeTime' }).length, 2)
+    await view.press({ text: 'Compaction history' })
     assert.equal(view.find({ text: 'Terminal One' }), null)
     assert.deepEqual(view.errors, [])
-    assert.deepEqual(view.refusals, [])
   } finally { await view.unmount() }
 })
 
-test('quota history shows empty and failed requests', async () => {
+test('compaction history shows empty and failed requests', async () => {
   let fail = false
   const host = mockHost({ requests: {
     'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null }),
-    'quota.history': () => {
-      if (fail) throw hostError('action_failed')
-      return { messages: [] }
-    }
+    'quota.history': () => { if (fail) throw hostError('action_failed'); return { attempts: [] } }
   } })
   const view = await mount(panel, { host })
   try {
-    await view.press({ text: 'Quota history' })
-    assert.ok(view.find({ text: 'No quota messages yet.' }))
-    await view.press({ text: 'Quota history' })
+    await view.press({ text: 'Compaction history' })
+    assert.ok(view.find({ text: 'No compaction attempts yet.' }))
+    await view.press({ text: 'Compaction history' })
     fail = true
-    await view.press({ text: 'Quota history' })
-    assert.ok(view.find({ text: 'Unable to load quota history.' }))
+    await view.press({ text: 'Compaction history' })
+    assert.ok(view.find({ text: 'Unable to load compaction history.' }))
   } finally { await view.unmount() }
 })
 
-test('a live quota history snapshot wins over an older pending request', async () => {
-  let resolve!: (value: { messages: [] }) => void
+test('a live compaction history snapshot wins over an older pending request', async () => {
+  let resolve!: (value: { attempts: [] }) => void
   let markStarted!: () => void
   const started = new Promise<void>((done) => { markStarted = done })
-  const response = new Promise<{ messages: [] }>((done) => { resolve = done })
+  const response = new Promise<{ attempts: [] }>((done) => { resolve = done })
   const host = mockHost({ requests: {
     'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null }),
-    'quota.history': () => {
-      markStarted()
-      return response
-    }
+    'quota.history': () => { markStarted(); return response }
   } })
   const view = await mount(panel, { host })
   try {
-    const opening = view.press({ text: 'Quota history' })
+    const opening = view.press({ text: 'Compaction history' })
     await started
     const rendering = view.rerender()
     await Promise.resolve()
-    const loading = view.find({ text: 'Loading quota history…' })
-    const posting = view.post('quota.history.changed', { messages: [
-      { id: 1, session: 'Live session', kind: 'resume', at: 1900000000000, delivery: 'accepted' }
+    const loading = view.find({ text: 'Loading compaction history…' })
+    const posting = view.post('quota.history.changed', { attempts: [
+      { id: 1, session: 'Live session', at: 1900000000000, status: 'queued' }
     ] })
     const renderingLive = view.rerender()
     await Promise.resolve()
     const liveBeforeResponse = view.find({ text: 'Live session' })
-    resolve({ messages: [] })
+    resolve({ attempts: [] })
     await Promise.all([opening, posting, rendering, renderingLive])
     await view.settled()
     assert.ok(loading)
     assert.ok(liveBeforeResponse)
     assert.ok(view.find({ text: 'Live session' }))
-    assert.equal(view.find({ text: 'No quota messages yet.' }), null)
-  } finally {
-    resolve({ messages: [] })
-    await view.unmount()
-  }
+    assert.equal(view.find({ text: 'No compaction attempts yet.' }), null)
+  } finally { resolve({ attempts: [] }); await view.unmount() }
 })
 
-test('preferences expose labeled dependent controls and persist an integer threshold and interval', async () => {
+test('automatic compaction is a separate opt-in and preserves the threshold', async () => {
   const host = mockHost({
     capabilities: ['settings:own'],
-    requests: {
-      'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null })
-    }
+    requests: { 'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null }) },
+    settings: { compactionWarnings: true, warningThresholdPercent: 97 }
   })
   const view = await mount(panel, { host })
-  const warning = { label: 'Compaction warnings' }
-  const threshold = { label: 'Warning threshold (% used)' }
-  const keepAlive = { label: 'Session keep-alive' }
-  const interval = { label: 'Keep-alive when reset is less than (minutes)' }
   try {
-    assert.equal(view.find(warning), null)
     await view.press({ label: 'Open preferences' })
-    assert.equal(view.find(warning)?.props.checked, false)
-    assert.equal(view.find(threshold)?.props.value, 95)
-    assert.equal(view.find(keepAlive)?.props.disabled, true)
-    assert.equal(view.find(interval), null)
-
-    await view.toggle(warning)
-    await view.slide(threshold, 97)
-    await view.toggle(keepAlive)
-    assert.equal(view.find(interval)?.props.value, 30)
-    await view.slide(interval, 41)
+    assert.equal(view.find({ label: 'Automatic compaction' })?.props.checked, false)
+    assert.equal(view.find({ label: 'Compaction threshold (% used)' })?.props.value, 97)
+    assert.equal(view.find({ label: 'Session keep-alive' }), null)
+    await view.slide({ label: 'Compaction threshold (% used)' }, 96)
+    await view.toggle({ label: 'Automatic compaction' })
     await view.press({ text: 'Save preferences' })
-    assert.deepEqual(host.data().settings, {
-      compactionWarnings: true,
-      warningThresholdPercent: 97,
-      sessionKeepAlive: true,
-      keepAliveMinutes: 41
-    })
-    await view.press({ label: 'Close preferences' })
-    await view.press({ label: 'Open preferences' })
-    assert.equal(view.find(interval)?.props.value, 41)
-    await view.toggle(warning)
-    assert.equal(view.find(keepAlive)?.props.disabled, true)
-    assert.equal(view.find(interval), null)
+    assert.deepEqual(host.callsOf('settings.set'), [
+      { key: 'warningThresholdPercent', value: 96 },
+      { key: 'autoCompaction', value: true }
+    ])
     assert.deepEqual(view.refusals, [])
     assert.deepEqual(view.errors, [])
-  } finally {
-    await view.unmount()
-  }
+  } finally { await view.unmount() }
 })
 
 test('moves the active account to the top after the worker acknowledges a switch', async () => {
@@ -173,45 +137,17 @@ test('moves the active account to the top after the worker acknowledges a switch
   await view.unmount()
 })
 
-test('applies tighter near-reset limits before loosening the usage threshold', async () => {
-  const host = mockHost({
-    capabilities: ['settings:own'],
-    requests: {
-      'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null })
-    },
-    settings: {
-      compactionWarnings: true, sessionKeepAlive: true, warningThresholdPercent: 99, keepAliveMinutes: 60
-    }
-  })
-  const view = await mount(panel, { host })
-  try {
-    await view.press({ label: 'Open preferences' })
-    await view.slide({ label: 'Warning threshold (% used)' }, 95)
-    await view.slide({ label: 'Keep-alive when reset is less than (minutes)' }, 30)
-    await view.press({ text: 'Save preferences' })
-    assert.deepEqual(host.callsOf('settings.set'), [
-      { key: 'keepAliveMinutes', value: 30 },
-      { key: 'warningThresholdPercent', value: 95 }
-    ])
-  } finally {
-    await view.unmount()
-  }
-})
-
 test('a retry reconciles preferences successfully written before a partial save error', async () => {
-  const persisted = { compactionWarnings: true, warningThresholdPercent: 95 }
+  const persisted = { autoCompaction: true, warningThresholdPercent: 95 }
   let refuseThreshold = true
   const host = mockHost({
     capabilities: ['settings:own'],
-    requests: {
-      'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null })
-    },
+    requests: { 'accounts.get': () => ({ accounts: [], activeAccountId: null, updatedAt: null, error: null }) },
     settings: { ...persisted },
     results: {
       'settings.set': ({ key, value }: { key: string; value: unknown }) => {
-        if (key === 'compactionWarnings' && typeof value === 'boolean') {
-          persisted.compactionWarnings = value
-        } else if (key === 'warningThresholdPercent' && typeof value === 'number') {
+        if (key === 'autoCompaction' && typeof value === 'boolean') persisted.autoCompaction = value
+        if (key === 'warningThresholdPercent' && typeof value === 'number') {
           if (refuseThreshold) throw hostError('action_failed')
           persisted.warningThresholdPercent = value
         }
@@ -221,20 +157,17 @@ test('a retry reconciles preferences successfully written before a partial save 
   })
   const view = await mount(panel, { host })
   try {
-    const warning = { label: 'Compaction warnings' }
+    const toggle = { label: 'Automatic compaction' }
     await view.press({ label: 'Open preferences' })
-    await view.toggle(warning)
-    await view.slide({ label: 'Warning threshold (% used)' }, 94)
+    await view.toggle(toggle)
+    await view.slide({ label: 'Compaction threshold (% used)' }, 94)
     await view.press({ text: 'Save preferences' })
-    assert.equal(persisted.compactionWarnings, false)
+    assert.equal(persisted.autoCompaction, false)
     assert.ok(view.find({ text: 'Unable to load or save preferences.' }))
-
     refuseThreshold = false
-    await view.toggle(warning)
+    await view.toggle(toggle)
     await view.press({ text: 'Save preferences' })
-    assert.deepEqual(persisted, { compactionWarnings: true, warningThresholdPercent: 94 })
+    assert.deepEqual(persisted, { autoCompaction: true, warningThresholdPercent: 94 })
     assert.equal(view.find({ text: 'Unable to load or save preferences.' }), null)
-  } finally {
-    await view.unmount()
-  }
+  } finally { await view.unmount() }
 })

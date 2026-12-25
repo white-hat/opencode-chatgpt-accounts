@@ -2,9 +2,11 @@
   "manifestVersion": 2,
   "id": "opencode-chatgpt-accounts",
   "name": "OpenCode ChatGPT Accounts",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "ChatGPT subscription usage and account switching for OpenCode V2.",
-  "engines": { "orca": ">=1.4.248" },
+  "engines": {
+    "orca": ">=1.4.248"
+  },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "dist/worker.mjs",
@@ -18,7 +20,12 @@
         "ui": "components"
       }
     ],
-    "commands": [{ "id": "accounts.open", "title": "OpenCode: ChatGPT accounts" }],
+    "commands": [
+      {
+        "id": "accounts.open",
+        "title": "OpenCode: ChatGPT accounts"
+      }
+    ],
     "statusBarItems": [
       {
         "id": "usage",
@@ -32,7 +39,7 @@
       {
         "key": "autoRefresh",
         "title": "Refresh usage automatically",
-        "description": "Fetch usage on startup and periodically. When paused, manual refreshes and pending quota reset checks still work.",
+        "description": "Fetch usage on startup and periodically. When paused, manual refresh and account switching still fetch usage.",
         "type": "boolean",
         "default": true
       },
@@ -45,34 +52,19 @@
         "default": 120
       },
       {
-        "key": "compactionWarnings",
-        "title": "Compaction warnings",
-        "description": "Send quota mail to local OpenCode terminals from a dedicated Orca sender terminal; does not force compaction.",
+        "key": "autoCompaction",
+        "title": "Automatic compaction",
+        "description": "Queue compaction ahead of pending prompts for matching busy and idle sessions. Requires OpenCode 2.6 or newer on the default shared service and Orca host API 1.10.",
         "type": "boolean",
         "default": false
       },
       {
         "key": "warningThresholdPercent",
-        "title": "Warning threshold (% used)",
+        "title": "Compaction threshold (% used)",
         "type": "integer",
         "minimum": 90,
         "maximum": 99,
         "default": 95
-      },
-      {
-        "key": "sessionKeepAlive",
-        "title": "Session keep-alive",
-        "description": "Requires compaction warnings. Near a 5-hour reset, ask the agent to send keep-alives every 10 minutes instead of asking it to compact.",
-        "type": "boolean",
-        "default": false
-      },
-      {
-        "key": "keepAliveMinutes",
-        "title": "Keep-alive when reset is less than (minutes)",
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 99,
-        "default": 30
       },
       {
         "key": "opencodeExecutable",
@@ -84,7 +76,7 @@
       {
         "key": "orcaExecutable",
         "title": "Orca executable",
-        "description": "Used to open the account panel and deliver enabled terminal mail. Empty uses orca on macOS, orca.exe on Windows, or orca-ide on Linux.",
+        "description": "Opens the account panel and checks which terminals are live. Empty uses orca on macOS, orca.exe on Windows, or orca-ide on Linux.",
         "type": "string",
         "default": ""
       },
@@ -98,7 +90,7 @@
       {
         "key": "xdgDataHome",
         "title": "OpenCode XDG_DATA_HOME",
-        "description": "Optional absolute data path for a custom or Orca-managed OpenCode profile. Empty uses OpenCode’s default profile.",
+        "description": "Optional absolute data path for a custom or Orca-managed OpenCode profile. Empty uses OpenCode\u2019s default profile.",
         "type": "string",
         "default": ""
       },
@@ -111,5 +103,15 @@
       }
     ]
   },
-  "capabilities": [{ "kind": "settings:own" }, { "kind": "terminal:send" }]
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
 }

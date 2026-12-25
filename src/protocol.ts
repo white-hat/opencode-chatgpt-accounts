@@ -10,7 +10,6 @@ export type ChatGPTAccount = {
   label: string
   active: boolean
   windows: UsageWindow[]
-  usageStartedAt?: number
   error: string | null
 }
 
@@ -21,15 +20,14 @@ export type AccountsState = {
   error: string | null
 }
 
-export type QuotaMessage = {
+export type CompactionAttempt = {
   id: number
   session: string
-  kind: 'compaction' | 'keep-alive' | 'resume'
   at: number
-  delivery: 'accepted' | 'held' | 'unknown'
+  status: 'queued' | 'unconfirmed'
 }
 
-export type QuotaHistory = { messages: QuotaMessage[] }
+export type QuotaHistory = { attempts: CompactionAttempt[]; notice?: string }
 
 declare module 'orca' {
   interface PluginRequests {

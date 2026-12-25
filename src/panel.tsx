@@ -19,7 +19,7 @@ import {
   type PanelContext
 } from 'orca'
 import type { AccountsState, QuotaHistory } from './protocol'
-import { minutesRange, readQuotaPreferences, thresholdRange, type QuotaPreferences } from './preferences'
+import { readQuotaPreferences, thresholdRange, type QuotaPreferences } from './preferences'
 
 const state = atom<AccountsState | null>(null)
 const busy = atom(false)
@@ -61,24 +61,22 @@ async function toggleHistory(): Promise<void> {
 
 function History() {
   const current = read(history)
-  const labels = { compaction: 'Compaction', 'keep-alive': 'Keep-alive', resume: 'Resume' }
-  const deliveries = {
-    accepted: 'Accepted by Orca; does not mean read',
-    held: 'Held; queued',
-    unknown: 'Unknown'
+  const statuses = {
+    queued: 'Queued for compaction; not confirmed completed',
+    unconfirmed: 'Unconfirmed; completion is unknown'
   }
   return (
     <Box padding="sm" gap="sm" border radius="md">
-      <Heading level={2}>Quota history</Heading>
-      {read(historyLoading) ? <Text muted>Loading quota history…</Text> : null}
-      {read(historyError) ? <Text tone="danger">Unable to load quota history.</Text> : null}
-      {current && current.messages.length === 0 ? <Text muted>No quota messages yet.</Text> : null}
-      {current?.messages.map((message) => (
+      <Heading level={2}>Compaction history</Heading>
+      {read(historyLoading) ? <Text muted>Loading compaction history…</Text> : null}
+      {read(historyError) ? <Text tone="danger">Unable to load compaction history.</Text> : null}
+      {current?.notice ? <Text tone="warning">{current.notice}</Text> : null}
+      {current && current.attempts.length === 0 ? <Text muted>No compaction attempts yet.</Text> : null}
+      {current?.attempts.map((message) => (
         <Box key={String(message.id)} gap="xs" padding="sm" border radius="md">
           <Text weight="semibold">{message.session}</Text>
-          <Text>{labels[message.kind]}</Text>
           <Text><RelativeTime at={message.at} /></Text>
-          <Text>{deliveries[message.delivery]}</Text>
+          <Text>{statuses[message.status]}</Text>
         </Box>
       ))}
     </Box>
@@ -123,15 +121,10 @@ async function savePreferences(): Promise<void> {
   set(preferencesBusy, true)
   set(preferencesError, false)
   try {
-    // Each write reaches the worker separately. Tighten both bounds before loosening either,
-    // so no intermediate pair can admit a STOP that neither endpoint would admit.
-    const keys: (keyof QuotaPreferences)[] = draft.keepAliveMinutes < saved.keepAliveMinutes
-      ? ['keepAliveMinutes', 'warningThresholdPercent']
-      : ['warningThresholdPercent', 'keepAliveMinutes']
-    if (draft.sessionKeepAlive) keys.push('sessionKeepAlive')
-    else keys.unshift('sessionKeepAlive')
-    if (draft.compactionWarnings) keys.push('compactionWarnings')
-    else keys.unshift('compactionWarnings')
+    // Disable before changing the threshold; enable only after the threshold is saved.
+    const keys: (keyof QuotaPreferences)[] = draft.autoCompaction
+      ? ['warningThresholdPercent', 'autoCompaction']
+      : ['autoCompaction', 'warningThresholdPercent']
     let written = saved
     for (const key of keys) {
       if (runSignal.aborted) return
@@ -159,13 +152,13 @@ function Preferences() {
       {draft ? (
         <Stack gap="sm">
           <Switch
-            label="Compaction warnings"
-            checked={draft.compactionWarnings}
+            label="Automatic compaction"
+            checked={draft.autoCompaction}
             disabled={pending}
-            onChange={(checked) => editPreference('compactionWarnings', checked)}
+            onChange={(checked) => editPreference('autoCompaction', checked)}
           />
           <Slider
-            label="Warning threshold (% used)"
+            label="Compaction threshold (% used)"
             value={draft.warningThresholdPercent}
             {...thresholdRange}
             step={1}
@@ -173,23 +166,6 @@ function Preferences() {
             disabled={pending}
             onChange={(value) => editPreference('warningThresholdPercent', value)}
           />
-          <Switch
-            label="Session keep-alive"
-            checked={draft.compactionWarnings && draft.sessionKeepAlive}
-            disabled={pending || !draft.compactionWarnings}
-            onChange={(checked) => editPreference('sessionKeepAlive', checked)}
-          />
-          {draft.compactionWarnings && draft.sessionKeepAlive ? (
-            <Slider
-              label="Keep-alive when reset is less than (minutes)"
-              value={draft.keepAliveMinutes}
-              {...minutesRange}
-              step={1}
-              showValue
-              disabled={pending}
-              onChange={(value) => editPreference('keepAliveMinutes', value)}
-            />
-          ) : null}
           <Button
             disabled={pending || !saved || Object.keys(draft).every(
               (key) => draft[key as keyof QuotaPreferences] === saved[key as keyof QuotaPreferences]
@@ -201,12 +177,9 @@ function Preferences() {
         </Stack>
       ) : pending ? <Text muted>Loading preferences…</Text> : null}
       <Text muted size="xs">
-        Warnings ask the agent to act; they do not force compaction. A dedicated local Orca
-        terminal sends mail to OpenCode terminals. Orca does not expose their profile or account.
-      </Text>
-      <Text muted size="xs">
-        Near reset, the warning can ask the agent to send keep-alives every 10 minutes. The plugin
-        sends no follow-up pings. Orca can hold mail while the agent is busy.
+        Queues compaction requests for matching local OpenCode sessions, whether busy or idle,
+        ahead of pending prompts. Queued does not mean completed. Requires OpenCode 2.6 or newer
+        and Orca host API 1.10 (Orca 1.4.321 or newer).
       </Text>
     </Box>
   )
@@ -273,7 +246,7 @@ export default function Panel() {
       <Row justify="between" wrap>
         <Heading>ChatGPT accounts</Heading>
         <Row gap="xs">
-          <Button variant="ghost" onPress={() => void toggleHistory()}>Quota history</Button>
+          <Button variant="ghost" onPress={() => void toggleHistory()}>Compaction history</Button>
           <Button
             variant="ghost"
             disabled={pending}

@@ -29,8 +29,6 @@ test('normalizes ChatGPT accounts and quota without exposing credentials', async
     })
   })
   const state = await service.refresh()
-  const [active] = state.accounts
-  assert.ok(typeof active.usageStartedAt === 'number' && active.usageStartedAt <= state.updatedAt!)
   assert.deepEqual(state.accounts, [
     {
       id: 'a',
@@ -40,7 +38,6 @@ test('normalizes ChatGPT accounts and quota without exposing credentials', async
         { name: '5h', usedPercent: 18, resetsAt: 1700000000000 },
         { name: '7d', usedPercent: 30, resetsAt: 1700000100000 }
       ],
-      usageStartedAt: active.usageStartedAt,
       error: null
     }
   ])

@@ -30,7 +30,7 @@ export async function command(
   }
 }
 
-export function nativeTransport(settings: Settings): AccountTransport {
+export function nativeTransport(settings: Settings, run = command): AccountTransport {
   const env = { ...process.env }
   const dataHome = text(settings, 'xdgDataHome')
   const stateHome = text(settings, 'xdgStateHome')
@@ -45,10 +45,11 @@ export function nativeTransport(settings: Settings): AccountTransport {
     env.OPENCODE_DB = 'opencode.db'
   }
   return {
-    api(method, path, signal) {
-      return command(
+    api(method, path, signal, body) {
+      return run(
         text(settings, 'opencodeExecutable', 'opencode'),
-        [...(stateHome ? ['--standalone'] : []), 'api', method, path],
+        [...(stateHome ? ['--standalone'] : []), 'api', method, path,
+          ...(body ? ['--data', JSON.stringify(body)] : [])],
         env,
         signal
       )
@@ -106,6 +107,36 @@ export const orcaProgram = (settings: Settings) =>
     'orcaExecutable',
     process.platform === 'linux' ? 'orca-ide' : process.platform === 'win32' ? 'orca.exe' : 'orca'
   )
+
+export const canCompact = (settings: Settings) =>
+  !text(settings, 'xdgDataHome') && !text(settings, 'xdgStateHome')
+
+export async function liveLocalTerminals(settings: Settings, signal: AbortSignal, run = command) {
+  const response = await run(orcaProgram(settings), [
+    'terminal', 'list', '--environment', 'local', '--limit', '10000', '--json'
+  ], process.env, signal) as { ok?: boolean; result?: { terminals?: unknown[]; truncated?: boolean } } | null
+  if (response?.ok !== true || !Array.isArray(response.result?.terminals)) {
+    throw new Error('Orca live terminals unavailable')
+  }
+  let incomplete = response.result.truncated === true
+  const handles = new Set(response.result.terminals.flatMap((item) => {
+    const row = item as { handle?: unknown; executionHostId?: unknown; verdict?: unknown; connected?: unknown } | null
+    if (row?.executionHostId !== 'local' || row.connected !== true) return []
+    if (row.verdict === 'live' && typeof row.handle === 'string' && /^term_[0-9a-f-]{36}$/i.test(row.handle)) {
+      return [row.handle]
+    }
+    if (row.verdict == null || row.verdict === 'unverifiable') incomplete = true
+    return []
+  }))
+  return { handles, incomplete }
+}
+
+export function compactionApiSupported(info: unknown) {
+  const version = (info as { version?: unknown } | null)?.version
+  if (typeof version !== 'string') return false
+  const match = /^(\d+)\.(\d+)\.\d+(?:[-+].*)?$/.exec(version)
+  return Boolean(match && (+match[1] > 2 || (+match[1] === 2 && +match[2] >= 6)))
+}
 
 export function quotaProfile(settings: Settings): string {
   return JSON.stringify([

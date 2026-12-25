@@ -23,8 +23,8 @@ jobs:
             sha256: '3dee1b7d597b5a2914539dc995d9e4e1547e3bafb1e679295d5884f439cb4082'
             typecheck: false
           # 1.4.248's packaged CLI can run the tests, but its type generator is missing files.
-          - version: '1.4.274'
-            sha256: '96a2abd7172ac81338fe280678cdad4bd032c6d1591b11957acecae50ca54188'
+          - version: '1.4.321'
+            sha256: 'b593194dbf825a8d5a05c633ae0d8ce39599507bc417b6dc5c7b02e2452dd468'
             typecheck: true
     env:
       ORCA_BACKGROUND_LAUNCH: '1'

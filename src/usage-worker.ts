@@ -1,8 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createAccountService, type AccountTransport } from './accounts'
 import { readQuotaPreferences } from './preferences'
-import { createQuotaActions, type TerminalMailTransport, type WarningJournal } from './quota-actions'
-import { createQuotaHistory, type QuotaHistoryStore } from './quota-history'
+import { createQuotaActions, createQuotaHistory, type QuotaCompactionContext } from './quota-actions'
 import type { AccountsState } from './protocol'
 
 const empty: AccountsState = { accounts: [], activeAccountId: null, updatedAt: null, error: null }
@@ -10,14 +9,11 @@ const empty: AccountsState = { accounts: [], activeAccountId: null, updatedAt: n
 export function createWorker(
   transport: AccountTransport,
   openPanel: () => Promise<void>,
-  mail?: TerminalMailTransport,
-  quotaContext?: { profile: string; journal: WarningJournal; history?: QuotaHistoryStore }
+  quotaContext?: QuotaCompactionContext
 ) {
   const controller = new AbortController()
   const subscriptions: { dispose(): void }[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
-  let resumeTimer: ReturnType<typeof setTimeout> | undefined
-  let quotaRevision = 0
   let quota: ReturnType<typeof createQuotaActions> | undefined
   let pending: Promise<AccountsState> | undefined
   let queue: Promise<void> = Promise.resolve()
@@ -34,7 +30,7 @@ export function createWorker(
       const autoRefresh = settings.autoRefresh !== false
       const seconds = typeof settings.refreshSeconds === 'number' ? settings.refreshSeconds : 120
       const preferences = readQuotaPreferences(settings)
-      if (mail) quota = createQuotaActions(mail, preferences, { ...quotaContext, history })
+      if (quotaContext) quota = createQuotaActions(transport.api, preferences, { ...quotaContext, history })
       let postedHistory: number | undefined
 
       function postHistory() {
@@ -43,36 +39,12 @@ export function createWorker(
         orca.panels.post('quota.history.changed', history.snapshot())
       }
 
-      function scheduleResumeCheck(checkOverdue = false) {
-        clearTimeout(resumeTimer)
-        const due = quota?.nextResumeCheck(checkOverdue)
-        if (due == null || controller.signal.aborted) return
-        const revision = quotaRevision
-        resumeTimer = setTimeout(() => {
-          void (async () => {
-            // Don't race a manual/periodic refresh. If it hasn't published yet, it
-            // will observe quota and schedule the next check itself.
-            await pending?.catch(() => undefined)
-            if (revision !== quotaRevision || controller.signal.aborted) return
-            await refresh()
-          })().catch(() => {
-            orca.log('Unable to check whether the ChatGPT quota has reset.')
-            if (revision === quotaRevision) scheduleResumeCheck()
-          })
-        }, Math.min(2 ** 31 - 1, Math.max(1, due - Date.now())))
-        resumeTimer.unref?.()
-      }
-
       function observeQuota(next: AccountsState) {
         if (!quota) return
-        clearTimeout(resumeTimer)
-        const revision = ++quotaRevision
         void quota.observe(next).catch(() => {
-          orca.log('Unable to check ChatGPT quota messages.')
+          if (!controller.signal.aborted) orca.log('Unable to check quota-triggered OpenCode compaction.')
         }).finally(() => {
-          if (revision !== quotaRevision || controller.signal.aborted) return
-          scheduleResumeCheck()
-          postHistory()
+          if (!controller.signal.aborted) postHistory()
         })
       }
 
@@ -163,9 +135,8 @@ export function createWorker(
             throw new Error('Invalid account selection.')
           }
           return run(async () => {
-            quotaRevision++
-            clearTimeout(resumeTimer)
-            void quota?.cancel()
+            await quota?.cancel()
+            if (controller.signal.aborted) return state
             return publish(await service.select(id, controller.signal))
           })
         }),
@@ -185,19 +156,16 @@ export function createWorker(
       })
       if (autoRefresh) {
         void poll()
-      } else {
-        scheduleResumeCheck(true)
       }
       if (!controller.signal.aborted) postHistory()
     },
     async deactivate() {
       controller.abort()
       clearTimeout(timer)
-      clearTimeout(resumeTimer)
       for (const subscription of subscriptions) {
         subscription.dispose()
       }
-      await Promise.all([queue, quota?.cancel(), mail?.dispose?.()])
+      await Promise.all([queue, quota?.cancel()])
     }
   }
 }
